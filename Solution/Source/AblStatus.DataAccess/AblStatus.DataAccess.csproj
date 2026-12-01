@@ -17,6 +17,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Migrations\0001-initial.sql" />
+    <EmbeddedResource Include="Migrations\0002-counters.sql" />
   </ItemGroup>
 
 </Project>

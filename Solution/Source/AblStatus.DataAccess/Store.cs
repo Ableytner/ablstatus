@@ -106,4 +106,34 @@ public sealed class Store : IDisposable
         cmd.Parameters.AddWithValue("$t", cutoff.ToUniversalTime().ToString("o"));
         return cmd.ExecuteNonQuery();
     }
+
+    // ---- Counters ----
+    // Persistent running values (e.g. a restart-safe cumulative total) that are
+    // NOT subject to PruneMetrics. Unlike the `metrics` time series, a counter
+    // is a single always-current value keyed by name.
+
+    /// <summary>Reads a named counter, or null when it has never been written.</summary>
+    public double? ReadCounter(string key)
+    {
+        using var db = Connect();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT value FROM counters WHERE key = $k;";
+        cmd.Parameters.AddWithValue("$k", key);
+        var r = cmd.ExecuteScalar();
+        return r is null or DBNull ? null : Convert.ToDouble(r, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>Upserts a named counter (creates it if absent, else updates it).</summary>
+    public void WriteCounter(string key, double value, DateTime ts)
+    {
+        using var db = Connect();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText =
+            "INSERT INTO counters (key, value, updated_at) VALUES ($k, $v, $t) " +
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;";
+        cmd.Parameters.AddWithValue("$k", key);
+        cmd.Parameters.AddWithValue("$v", value);
+        cmd.Parameters.AddWithValue("$t", ts.ToUniversalTime().ToString("o"));
+        cmd.ExecuteNonQuery();
+    }
 }

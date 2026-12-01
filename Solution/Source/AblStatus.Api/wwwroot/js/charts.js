@@ -20,6 +20,26 @@
     return v.toFixed(2);
   }
 
+  /** Abbreviated large-total formatting (K/M/B/T) for unbounded counters, e.g.
+   *  cumulative tokens: 42K, 592M, 3B, 256T. One decimal, trailing ".0" dropped.
+   *  Uses the largest unit that keeps the rounded value under 1000 (999,999 → 1M). */
+  function fmtTokens(v) {
+    if (v == null || isNaN(v)) return "–";
+    const a = Math.abs(v);
+    if (a < 1e3) return Math.round(v).toString();
+    const tiers = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]];
+    for (const [div, unit] of tiers) {
+      const s0 = (v / div).toFixed(1);
+      const n = parseFloat(s0);
+      if (n >= 1 && n < 1000) {
+        let s = s0;
+        if (s.endsWith(".0")) s = s.slice(0, -2);
+        return s + unit;
+      }
+    }
+    return Math.round(v).toString();
+  }
+
   /** Compact number for axis labels: whole numbers only, no unit. */
   function fmtAxis(v) {
     if (v == null || isNaN(v)) return "–";
@@ -522,6 +542,9 @@
       case "bytes": return fmtBytes(v);
       case "gib":   return v.toFixed(1) + " GiB";
       case "cores": return (Math.abs(v) < 0.01 ? v.toFixed(3) : v.toFixed(2)) + " cores";
+      // Unbounded integer total (e.g. cumulative tokens): abbreviated K/M/B,
+      // no unit suffix (the card's sub-line already shows the unit).
+      case "tokens": return fmtTokens(v);
       // Composite "a/b" (e.g. replicas/wanted): value / value2.
       case "frac": {
         const a = Math.round(v);
@@ -548,6 +571,7 @@
       case "bytes": return "B";
       case "gib":   return "GiB";
       case "cores": return "cores";
+      case "tokens": return "tokens";
       case "num":   return "";
       case "frac":  return "";
       default:

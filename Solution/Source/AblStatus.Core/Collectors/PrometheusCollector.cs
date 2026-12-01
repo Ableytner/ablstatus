@@ -90,6 +90,13 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl) : IColl
         // churn shows up as step changes in this count.
         var livePods = await QueryAsync("count(kube_pod_info)", ct);
 
+        // llamacpp-server: tokens generated this session. A Prometheus counter
+        // that resets to 0 whenever llamacpp restarts, so the raw value is only
+        // a per-session figure. It is exposed as a system metric; CollectorService
+        // accumulates it across llamacpp restarts (and survives dashboard restarts)
+        // before it is shown.
+        var llamacppTokens = await QueryAsync("sum(llamacpp:tokens_predicted_total)", ct);
+
         // Docker containers (cAdvisor): per-container CPU (cores) + RAM (working
         // set) across BOTH hosts. job=~"cadvisor-docker(-fith)?" matches ainz
         // ("cadvisor-docker") and fith ("cadvisor-docker-fith"); grouping by
@@ -432,6 +439,13 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl) : IColl
             Metric("gpuUtil", "GPU", "pct", gUtil, "%"),
         };
         systemMetrics.AddRange(hostActuals);
+
+        // Only add the token metric when llamacpp is reporting (otherwise the
+        // card would read "0" while the server is down). CollectorService turns
+        // the raw session counter into the restart-safe cumulative total.
+        var llamacppTokensVal = Val(llamacppTokens, _ => true);
+        if (llamacppTokensVal.HasValue)
+            systemMetrics.Add(Metric("llamacppTokens", "total tokens", "tokens", llamacppTokensVal, "tokens"));
 
         var overview = new Overview
         {
