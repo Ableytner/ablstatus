@@ -1,17 +1,17 @@
-using AblStatus.Core.Models;
+using AblStatus.DataAccess;
 
 namespace AblStatus.Core.Collectors;
 
 /// <summary>
-/// A Collector produces a point-in-time <see cref="Snapshot"/> of the system.
-/// Implement this interface against any data source (an in-cluster API, a
-/// metrics endpoint, an encrypted tunnel) and register it in <c>Program.cs</c> —
-/// no other part of the system changes.
+/// A Collector fetches raw data from its source and persists entities,
+/// datapoints, and counters to the <see cref="Store"/>. It knows nothing about
+/// display shaping (labels, formats, units, status, grouping) — that is the
+/// Reader's job.
 /// </summary>
 public interface ICollector
 {
     string Name { get; }
-    Task<Snapshot> CollectAsync(CancellationToken ct = default);
+    Task CollectAsync(CancellationToken ct = default);
 }
 
 /// <summary>

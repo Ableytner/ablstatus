@@ -12,9 +12,9 @@ namespace AblStatus.Api.Controllers;
 /// </summary>
 [ApiController]
 [Route("api/v1")]
-public class OverviewController(LatestSnapshot latest, Store store, CollectorStatus status, AblStatusOptions options, ICollector collector, NoticeFile noticeFile) : ControllerBase
+public class OverviewController(SnapshotReader reader, Store store, CollectorStatus status, AblStatusOptions options, ICollector collector, NoticeFile noticeFile) : ControllerBase
 {
-    private readonly LatestSnapshot _latest = latest;
+    private readonly SnapshotReader _reader = reader;
     private readonly Store _store = store;
     private readonly CollectorStatus _status = status;
     private readonly AblStatusOptions _options = options;
@@ -22,16 +22,16 @@ public class OverviewController(LatestSnapshot latest, Store store, CollectorSta
     private readonly NoticeFile _noticeFile = noticeFile;
 
     /// <summary>
-    /// Current overview snapshot (in-memory, always fresh) plus the data-source
-    /// health, so the UI can show a "cached data" banner when the source is
-    /// unreachable. Shape: { overview: Overview|null, services: [Service],
-    /// source: SourceStatus }.
+    /// Current overview snapshot (read from DB on every request) plus the
+    /// data-source health, so the UI can show a "cached data" banner when the
+    /// source is unreachable. Shape: { overview: Overview|null, services:
+    /// [Service], source: SourceStatus }.
     /// </summary>
     [HttpGet("overview")]
     public IActionResult Overview()
     {
         Response.Headers.CacheControl = "no-store";
-        var snap = _latest.Get();
+        var snap = _reader.Read();
         return Ok(new
         {
             overview = snap?.Overview,
@@ -56,7 +56,7 @@ public class OverviewController(LatestSnapshot latest, Store store, CollectorSta
     public IActionResult Services()
     {
         Response.Headers.CacheControl = "no-store";
-        return Ok(_latest.Get()?.Services ?? new List<Service>());
+        return Ok(_reader.Read()?.Services ?? new List<Service>());
     }
 
     /// <summary>One service by id.</summary>
@@ -64,7 +64,7 @@ public class OverviewController(LatestSnapshot latest, Store store, CollectorSta
     public IActionResult Service(string id)
     {
         Response.Headers.CacheControl = "no-store";
-        var svc = _latest.Get()?.Services.FirstOrDefault(s => s.Id == id);
+        var svc = _reader.Read()?.Services.FirstOrDefault(s => s.Id == id);
         if (svc is null)
         {
             return NotFound(new { error = "service not found" });
