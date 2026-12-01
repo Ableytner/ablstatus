@@ -1,0 +1,99 @@
+name: Release tagged image
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_number:
+        description: "Version of the image to build and push"
+        required: true
+        type: string
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tag:
+    runs-on: [self-hosted, linux]
+    steps:
+    - uses: mukunku/tag-exists-action@v1.7.0
+      id: check-tag
+      with:
+        tag: ${{ github.event.inputs.version_number }}
+    - name: Fail if tag exists
+      if: steps.check-tag.outputs.exists == 'true'
+      uses: actions/github-script@v9
+      with:
+        # https://timheuer.com/blog/manually-force-a-failure-in-github-action-step/#evaluating-your-condition-and-failing-the-step-manually
+        script: |
+            core.setFailed("Tag ${{ github.event.inputs.version_number }} already exists!")
+    - name: Print tag if it doesn't exist
+      if: steps.check-tag.outputs.exists == 'false'
+      run: |
+        echo "Tag ${{ github.event.inputs.version_number }} doesn't yet exist and can be created"
+
+  meta:
+    runs-on: [self-hosted, linux]
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+      labels: ${{ steps.meta.outputs.labels }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: lowercase github.repository
+        run: echo "IMAGE_NAME=$(echo ${{github.repository}} | tr '[:upper:]' '[:lower:]')" >> ${GITHUB_ENV}
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=dev
+            type=raw,value=latest,enable=${{ inputs.version_number != '' }}
+            type=raw,value=${{ inputs.version_number }},enable=${{ inputs.version_number != '' }}
+          labels: |
+            org.opencontainers.image.authors=Ableytner
+
+  build-push:
+    needs: [tag, meta]
+    permissions:
+      contents: read
+      packages: write
+    uses: Ableytner/shared-workflows/.github/workflows/build-push.yml@main
+    with:
+      context: ./Solution
+      dockerfile: ./Solution/Source/AblStatus.Api/Dockerfile
+      platforms: linux/amd64
+      push: true
+      tags: ${{ needs.meta.outputs.tags }}
+      labels: ${{ needs.meta.outputs.labels }}
+
+  deploy:
+    needs: [build-push]
+    uses: Ableytner/shared-workflows/.github/workflows/deploy.yml@main
+    with:
+      deploy_name: ablstatus
+    secrets:
+      ABLAPI_USER_ID: ${{ secrets.ABLAPI_USER_ID }}
+      ABLAPI_TOKEN: ${{ secrets.ABLAPI_TOKEN }}
+
+  release:
+    needs: [build-push]
+    runs-on: [self-hosted, linux]
+    permissions:
+      contents: write
+    steps:
+    - name: Create body.md
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh api --method POST -H "Accept: application/vnd.github+json" \
+          "/repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+          -f tag_name="${{ github.event.inputs.version_number }}" \
+          --jq ".body" \
+          > body.md
+    - name: Create new release
+      uses: ncipollo/release-action@v1.21.0
+      with:
+        bodyFile: "body.md"
+        tag: ${{ github.event.inputs.version_number }}
+        token: ${{ secrets.GITHUB_TOKEN }}

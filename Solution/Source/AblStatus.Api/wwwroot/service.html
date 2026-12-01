@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Service · Homelab Status</title>
+  <link rel="stylesheet" href="/css/style.css" />
+  <script src="/js/theme.js"></script>
+</head>
+<body>
+  <div class="banners">
+    <div id="source-banner"></div>
+    <div id="notice"></div>
+  </div>
+  <div class="wrap">
+    <header class="top">
+      <a class="brand" href="/">
+        <div class="logo">◈</div>
+        <div>
+          <h1 id="svc-title">Service</h1>
+          <div class="sub" id="svc-sub">…</div>
+        </div>
+      </a>
+      <div class="top-right">
+        <div class="overall" id="overall">
+          <span class="dot unknown"></span>
+          <span id="overall-label">…</span>
+        </div>
+        <button class="theme-toggle" id="theme-toggle" type="button"></button>
+      </div>
+    </header>
+
+    <section class="stats" id="stats"></section>
+
+    <div class="range-bar" id="range-bar">
+      <span class="meta">history</span>
+      <span id="range-pick"></span>
+    </div>
+
+    <section id="charts"></section>
+
+    <footer class="foot">
+      <span><a href="/">← back to overview</a></span>
+      <div class="right"></div>
+    </footer>
+  </div>
+
+  <script src="/js/charts.js"></script>
+  <script src="/js/service.js"></script>
+</body>
+</html>

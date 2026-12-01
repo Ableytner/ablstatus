@@ -1,0 +1,29 @@
+# ---- .NET build artifacts ----
+bin/
+obj/
+*.user
+*.suo
+.vs/
+.vscode/
+
+# ---- Runtime data volume (SQLite db, notice file) ----
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# ---- Secrets / local config (keep the example) ----
+.env
+!.env.example
+
+# ---- Logs ----
+*.log
+logs/
+
+# ---- OS / editor noise ----
+.DS_Store
+Thumbs.db
+*.swp
+*~

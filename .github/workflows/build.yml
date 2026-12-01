@@ -1,0 +1,53 @@
+name: Build images
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  meta:
+    runs-on: [self-hosted, linux]
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+      labels: ${{ steps.meta.outputs.labels }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: lowercase github.repository
+        run: echo "IMAGE_NAME=$(echo ${{github.repository}} | tr '[:upper:]' '[:lower:]')" >> ${GITHUB_ENV}
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=dev
+          labels: |
+            org.opencontainers.image.authors=Ableytner
+
+  build-push:
+    needs: [meta]
+    permissions:
+      contents: read
+      packages: write
+    uses: Ableytner/shared-workflows/.github/workflows/build-push.yml@main
+    with:
+      context: ./Solution
+      dockerfile: ./Solution/Source/AblStatus.Api/Dockerfile
+      platforms: linux/amd64
+      push: true
+      tags: ${{ needs.meta.outputs.tags }}
+      labels: ${{ needs.meta.outputs.labels }}
+
+  deploy:
+    needs: [build-push]
+    uses: Ableytner/shared-workflows/.github/workflows/deploy.yml@main
+    with:
+      deploy_name: ablstatus
+    secrets:
+      ABLAPI_USER_ID: ${{ secrets.ABLAPI_USER_ID }}
+      ABLAPI_TOKEN: ${{ secrets.ABLAPI_TOKEN }}

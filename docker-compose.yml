@@ -1,0 +1,17 @@
+services:
+  ablstatus:
+    container_name: ablstatus
+    hostname: ablstatus
+    build:
+      context: ./Solution
+      dockerfile: ./Source/AblStatus.Api/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      ABLSTATUS_PROMETHEUS_URL: "${ABLSTATUS_PROMETHEUS_URL}"
+      ABLSTATUS_INTERVAL: "${ABLSTATUS_INTERVAL}"
+      ABLSTATUS_BACKFILL: "${ABLSTATUS_BACKFILL}"
+      ABLSTATUS_PRUNE_AFTER: "${ABLSTATUS_PRUNE_AFTER}"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped

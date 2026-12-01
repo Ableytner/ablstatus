@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Homelab Status</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f6fed'/%3E%3Ccircle cx='16' cy='16' r='6' fill='white'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/css/style.css" />
+  <script src="/js/theme.js"></script>
+</head>
+<body>
+  <div class="banners">
+    <div id="source-banner"></div>
+    <div id="notice"></div>
+  </div>
+
+  <div class="wrap">
+    <header class="top">
+      <a class="brand" href="/">
+        <div class="logo">◈</div>
+        <div>
+          <h1>Homelab Status</h1>
+          <div class="sub" id="updated">loading…</div>
+        </div>
+      </a>
+      <div class="top-right">
+        <div class="overall" id="overall">
+          <span class="dot unknown"></span>
+          <span id="overall-label">Checking…</span>
+        </div>
+        <button class="theme-toggle" id="theme-toggle" type="button"></button>
+      </div>
+    </header>
+
+    <section class="stats" id="stats"></section>
+
+    <section class="cluster">
+      <div class="cluster-row">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Cluster CPU</h2>
+            <div class="head-right">
+              <div class="range-pick" id="cpu-range"></div>
+              <span class="meta">cluster · %</span>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div id="chart-cpu" style="height:180px"></div>
+            <div class="legend" id="chart-cpu-legend" style="margin-top:10px"></div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Cluster CPU per service</h2>
+            <span class="meta">top 10 · cores</span>
+          </div>
+          <div class="panel-body">
+            <div id="chart-cpu-svc" style="height:180px"></div>
+            <div class="legend" id="chart-cpu-svc-legend" style="margin-top:10px"></div>
+          </div>
+        </div>
+      </div>
+      <div class="cluster-row">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Cluster memory</h2>
+            <div class="head-right">
+              <div class="range-pick" id="ram-range"></div>
+              <span class="meta">cluster · GiB</span>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div id="chart-ram" style="height:180px"></div>
+            <div class="legend" id="chart-ram-legend" style="margin-top:10px"></div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Cluster memory per service</h2>
+            <span class="meta">top 10 · GiB</span>
+          </div>
+          <div class="panel-body">
+            <div id="chart-ram-svc" style="height:180px"></div>
+            <div class="legend" id="chart-ram-svc-legend" style="margin-top:10px"></div>
+          </div>
+        </div>
+      </div>
+      <div class="cluster-row">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Cluster CPU per host</h2>
+            <span class="meta">all hosts · %</span>
+          </div>
+          <div class="panel-body">
+            <div id="chart-cpu-host" style="height:180px"></div>
+            <div class="legend" id="chart-cpu-host-legend" style="margin-top:10px"></div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Cluster memory per host</h2>
+            <span class="meta">all hosts · %</span>
+          </div>
+          <div class="panel-body">
+            <div id="chart-ram-host" style="height:180px"></div>
+            <div class="legend" id="chart-ram-host-legend" style="margin-top:10px"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="groups"></section>
+
+    <footer class="foot">
+      <span id="foot-source">data source: prometheus</span>
+      <div class="right">
+        <span id="foot-updated"></span>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/js/charts.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>

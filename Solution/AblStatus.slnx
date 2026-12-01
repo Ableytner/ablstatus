@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/Source/">
+    <Project Path="Source/AblStatus.Api/AblStatus.Api.csproj" />
+    <Project Path="Source/AblStatus.Core/AblStatus.Core.csproj" />
+    <Project Path="Source/AblStatus.DataAccess/AblStatus.DataAccess.csproj" />
+  </Folder>
+</Solution>

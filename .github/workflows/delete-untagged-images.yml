@@ -1,0 +1,12 @@
+name: Delete untagged docker images
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 12 * *' # 04:00am, on day 12 of every month
+
+jobs:
+  delete-untagged:
+    permissions:
+      packages: write
+    uses: Ableytner/shared-workflows/.github/workflows/delete-untagged-images.yml@main
