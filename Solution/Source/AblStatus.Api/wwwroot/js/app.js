@@ -188,10 +188,11 @@
   }
 
   // Advance the 3-state sort cycle for a column: default → first → second →
-  // default. CPU/RAM start descending (highest first), since the top consumers
-  // are what you usually want to see; other columns start ascending.
+  // default. CPU/RAM/replicas/restarts start descending (highest first), since
+  // the top consumers / most-replicated / most-churned workloads are what you
+  // usually want to see; other columns start ascending.
   function nextSort(st, col) {
-    const descFirst = col === "cpu" || col === "ram";
+    const descFirst = col === "cpu" || col === "ram" || col === "replicas" || col === "restarts";
     if (!st || st.col !== col) return { col, dir: descFirst ? -1 : 1 };
     if (descFirst ? st.dir === -1 : st.dir === 1) {
       return { col, dir: descFirst ? 1 : -1 };
