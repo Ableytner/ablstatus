@@ -67,14 +67,14 @@ jobs:
       tags: ${{ needs.meta.outputs.tags }}
       labels: ${{ needs.meta.outputs.labels }}
 
-  deploy:
-    needs: [build-push]
-    uses: Ableytner/shared-workflows/.github/workflows/deploy.yml@main
-    with:
-      deploy_name: ablstatus
-    secrets:
-      ABLAPI_USER_ID: ${{ secrets.ABLAPI_USER_ID }}
-      ABLAPI_TOKEN: ${{ secrets.ABLAPI_TOKEN }}
+  # deploy:
+  #   needs: [build-push]
+  #   uses: Ableytner/shared-workflows/.github/workflows/deploy.yml@main
+  #   with:
+  #     deploy_name: ablstatus
+  #   secrets:
+  #     ABLAPI_USER_ID: ${{ secrets.ABLAPI_USER_ID }}
+  #     ABLAPI_TOKEN: ${{ secrets.ABLAPI_TOKEN }}
 
   release:
     needs: [build-push]
