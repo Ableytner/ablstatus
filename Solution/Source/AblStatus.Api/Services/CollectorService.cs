@@ -77,21 +77,28 @@ public sealed class CollectorService(
         }
 
         var span = options.BackfillDuration;
-        var until = DateTime.UtcNow.AddMinutes(-DateTime.UtcNow.Minute % 5);
+        // Align to the exact 5-minute window start (seconds and ticks zeroed) so
+        // the backfilled rows land on the same (series, ts) keys the live ticks
+        // will overwrite, instead of sitting beside them.
+        var now = DateTime.UtcNow;
+        var until = now.AddMinutes(-now.Minute % 5).AddSeconds(-now.Second).AddTicks(-now.Ticks % TimeSpan.TicksPerSecond);
         var since = until - span;
         var step = TimeSpan.FromMinutes(5);
 
+        // Fetch every series' history first, then persist it all in a single
+        // transaction: the backfill is one HTTP call per series plus one commit,
+        // not one commit per series.
+        var points = new List<(string Series, MetricPoint Point)>();
         var seriesCount = 0;
         foreach (var series in backfillable.SeriesKeys)
         {
             ct.ThrowIfCancellationRequested();
-            var pts = backfillable.Backfill(series, since, until, step);
+            var pts = await Task.Run(() => backfillable.Backfill(series, since, until, step), ct);
             if (pts.Count == 0)
             {
                 continue;
             }
-
-            await Task.Run(() => store.WriteMetrics(series, pts), ct);
+            points.AddRange(pts.Select(p => (series, p)));
             seriesCount++;
         }
 
@@ -99,13 +106,18 @@ public sealed class CollectorService(
         foreach (var key in backfillable.SystemSeriesKeys)
         {
             ct.ThrowIfCancellationRequested();
-            var sysPts = backfillable.SystemSeries(key, since, until, step);
+            var sysPts = await Task.Run(() => backfillable.SystemSeries(key, since, until, step), ct);
             if (sysPts.Count == 0)
             {
                 continue;
             }
-            await Task.Run(() => store.WriteMetrics(key, sysPts), ct);
+            points.AddRange(sysPts.Select(p => (key, p)));
             seriesCount++;
+        }
+
+        if (points.Count > 0)
+        {
+            await Task.Run(() => store.WriteMetricsBatch(points), ct);
         }
 
         logger.LogInformation("backfilled {Span} of history for {Count} series", span, seriesCount);

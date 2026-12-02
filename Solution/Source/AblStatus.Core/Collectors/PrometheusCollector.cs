@@ -31,41 +31,81 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var (_, prevK8s, _, _, _) = _store.ReadEntities();
         var prevK8sMap = prevK8s.ToDictionary(k => (k.Namespace, k.Id));
 
-        // Fire every instant query in parallel.
-        var hosts = await QueryAsync("up{job=~\"node-exporter.*\"}", ct);
-        var hostCpu = await QueryAsync("100 - avg(rate(node_cpu_seconds_total{mode=\"idle\"}[5m])) by (instance) * 100", ct);
-        var hostRam = await QueryAsync("(1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100", ct);
-        var hostDisk = await QueryAsync($"(1 - node_filesystem_avail_bytes{{{DiskFlt}}} / node_filesystem_size_bytes{{{DiskFlt}}}) * 100", ct);
-        var hostCpuCores = await QueryAsync("count(node_cpu_seconds_total{mode=\"idle\"}) by (instance)", ct);
-        var hostRamTotal = await QueryAsync("node_memory_MemTotal_bytes", ct);
-        var hostRamUsed = await QueryAsync("node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes", ct);
-        var hostDiskTotal = await QueryAsync($"node_filesystem_size_bytes{{{DiskFlt}}}", ct);
-        var hostDiskUsed = await QueryAsync($"node_filesystem_size_bytes{{{DiskFlt}}} - node_filesystem_avail_bytes{{{DiskFlt}}}", ct);
+        // Fire every instant query in parallel: each query is independent, so
+        // the tick's Prometheus latency is the slowest query, not the sum.
+        var hostsQ = QueryAsync("up{job=~\"node-exporter.*\"}", ct);
+        var hostCpuQ = QueryAsync("100 - avg(rate(node_cpu_seconds_total{mode=\"idle\"}[5m])) by (instance) * 100", ct);
+        var hostRamQ = QueryAsync("(1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100", ct);
+        var hostDiskQ = QueryAsync($"(1 - node_filesystem_avail_bytes{{{DiskFlt}}} / node_filesystem_size_bytes{{{DiskFlt}}}) * 100", ct);
+        var hostCpuCoresQ = QueryAsync("count(node_cpu_seconds_total{mode=\"idle\"}) by (instance)", ct);
+        var hostRamTotalQ = QueryAsync("node_memory_MemTotal_bytes", ct);
+        var hostRamUsedQ = QueryAsync("node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes", ct);
+        var hostDiskTotalQ = QueryAsync($"node_filesystem_size_bytes{{{DiskFlt}}}", ct);
+        var hostDiskUsedQ = QueryAsync($"node_filesystem_size_bytes{{{DiskFlt}}} - node_filesystem_avail_bytes{{{DiskFlt}}}", ct);
 
-        var depSpec = await QueryAsync("kube_deployment_spec_replicas", ct);
-        var depAvail = await QueryAsync("kube_deployment_status_replicas_available", ct);
-        var depRestarts = await QueryAsync("sum by (namespace, pod) (kube_pod_container_status_restarts_total)", ct);
-        var k8sCpu = await QueryAsync(K8sCpuByWorkload(), ct);
-        var k8sRam = await QueryAsync(K8sRamByWorkload(), ct);
+        var depSpecQ = QueryAsync("kube_deployment_spec_replicas", ct);
+        var depAvailQ = QueryAsync("kube_deployment_status_replicas_available", ct);
+        var depRestartsQ = QueryAsync("sum by (namespace, pod) (kube_pod_container_status_restarts_total)", ct);
+        var k8sCpuQ = QueryAsync(K8sCpuByWorkload(), ct);
+        var k8sRamQ = QueryAsync(K8sRamByWorkload(), ct);
 
-        var gpuUtil = await QueryAsync("amd_gpu_gfx_activity", ct);
-        var gpuVramUsed = await QueryAsync("amd_gpu_used_vram", ct);
-        var gpuVramTotal = await QueryAsync("amd_gpu_total_vram", ct);
-        var gpuTemp = await QueryAsync("amd_gpu_junction_temperature", ct);
-        var gpuPower = await QueryAsync("amd_gpu_average_package_power", ct);
+        var gpuUtilQ = QueryAsync("amd_gpu_gfx_activity", ct);
+        var gpuVramUsedQ = QueryAsync("amd_gpu_used_vram", ct);
+        var gpuVramTotalQ = QueryAsync("amd_gpu_total_vram", ct);
+        var gpuTempQ = QueryAsync("amd_gpu_junction_temperature", ct);
+        var gpuPowerQ = QueryAsync("amd_gpu_average_package_power", ct);
 
-        var etcd = await QueryAsync("sum(increase(k3s_etcd_snapshot_reconcile_duration_seconds_sum[24h])) / sum(increase(k3s_etcd_snapshot_reconcile_duration_seconds_count[24h]))", ct);
-        var certs = await QueryAsync("k3s_certificate_expiration_seconds", ct);
-        var nodes = await QueryAsync("kube_node_status_condition{condition=\"Ready\"}", ct);
+        var etcdQ = QueryAsync("sum(increase(k3s_etcd_snapshot_reconcile_duration_seconds_sum[24h])) / sum(increase(k3s_etcd_snapshot_reconcile_duration_seconds_count[24h]))", ct);
+        var certsQ = QueryAsync("k3s_certificate_expiration_seconds", ct);
+        var nodesQ = QueryAsync("kube_node_status_condition{condition=\"Ready\"}", ct);
 
-        var clusterCpuCores = await QueryAsync("sum(rate(node_cpu_seconds_total{job=~\"node-exporter.*\", mode!=\"idle\"}[5m]))", ct);
-        var clusterRam = await QueryAsync("sum(node_memory_MemTotal_bytes{job=~\"node-exporter.*\"}) - sum(node_memory_MemAvailable_bytes{job=~\"node-exporter.*\"})", ct);
-        var livePods = await QueryAsync("count(kube_pod_info)", ct);
+        var clusterCpuCoresQ = QueryAsync("sum(rate(node_cpu_seconds_total{job=~\"node-exporter.*\", mode!=\"idle\"}[5m]))", ct);
+        var clusterRamQ = QueryAsync("sum(node_memory_MemTotal_bytes{job=~\"node-exporter.*\"}) - sum(node_memory_MemAvailable_bytes{job=~\"node-exporter.*\"})", ct);
+        var livePodsQ = QueryAsync("count(kube_pod_info)", ct);
 
-        var llamacppTokens = await QueryAsync("sum(llamacpp:tokens_predicted_total)", ct);
+        var llamacppTokensQ = QueryAsync("sum(llamacpp:tokens_predicted_total)", ct);
 
-        var contCpu = await QueryAsync("sum by (instance, name) (rate(container_cpu_usage_seconds_total{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}[5m]))", ct);
-        var contRam = await QueryAsync("container_memory_working_set_bytes{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}", ct);
+        var contCpuQ = QueryAsync("sum by (instance, name) (rate(container_cpu_usage_seconds_total{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}[5m]))", ct);
+        var contRamQ = QueryAsync("container_memory_working_set_bytes{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}", ct);
+
+        await Task.WhenAll(
+            hostsQ, hostCpuQ, hostRamQ, hostDiskQ, hostCpuCoresQ, hostRamTotalQ, hostRamUsedQ, hostDiskTotalQ, hostDiskUsedQ,
+            depSpecQ, depAvailQ, depRestartsQ, k8sCpuQ, k8sRamQ,
+            gpuUtilQ, gpuVramUsedQ, gpuVramTotalQ, gpuTempQ, gpuPowerQ,
+            etcdQ, certsQ, nodesQ,
+            clusterCpuCoresQ, clusterRamQ, livePodsQ,
+            llamacppTokensQ,
+            contCpuQ, contRamQ);
+
+        // All tasks are complete here, so these awaits return synchronously.
+        var hosts = await hostsQ;
+        var hostCpu = await hostCpuQ;
+        var hostRam = await hostRamQ;
+        var hostDisk = await hostDiskQ;
+        var hostCpuCores = await hostCpuCoresQ;
+        var hostRamTotal = await hostRamTotalQ;
+        var hostRamUsed = await hostRamUsedQ;
+        var hostDiskTotal = await hostDiskTotalQ;
+        var hostDiskUsed = await hostDiskUsedQ;
+        var depSpec = await depSpecQ;
+        var depAvail = await depAvailQ;
+        var depRestarts = await depRestartsQ;
+        var k8sCpu = await k8sCpuQ;
+        var k8sRam = await k8sRamQ;
+        var gpuUtil = await gpuUtilQ;
+        var gpuVramUsed = await gpuVramUsedQ;
+        var gpuVramTotal = await gpuVramTotalQ;
+        var gpuTemp = await gpuTempQ;
+        var gpuPower = await gpuPowerQ;
+        var etcd = await etcdQ;
+        var certs = await certsQ;
+        var nodes = await nodesQ;
+        var clusterCpuCores = await clusterCpuCoresQ;
+        var clusterRam = await clusterRamQ;
+        var livePods = await livePodsQ;
+        var llamacppTokens = await llamacppTokensQ;
+        var contCpu = await contCpuQ;
+        var contRam = await contRamQ;
 
         var now = DateTime.UtcNow;
         var datapoints = new List<Datapoint>();
@@ -309,12 +349,16 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         _store.WriteDatapoints(datapoints);
 
         // Write history points (5-minute bucketing) so charts accumulate over time.
-        var bucketTs = now.AddMinutes(-now.Minute % 5);
-        foreach (var dp in datapoints)
-        {
-            if (!double.IsFinite(dp.Value)) continue;
-            _store.WriteMetrics(dp.Series, new[] { new MetricPoint { Timestamp = bucketTs, Value = dp.Value } });
-        }
+        // The timestamp must be the exact window start (seconds and ticks zeroed):
+        // ticks within the same 5-minute window then overwrite the same row via
+        // INSERT OR REPLACE instead of appending a new one per tick.
+        var bucketTs = now
+            .AddMinutes(-now.Minute % 5)
+            .AddSeconds(-now.Second)
+            .AddTicks(-now.Ticks % TimeSpan.TicksPerSecond);
+        _store.WriteMetricsBatch(datapoints
+            .Where(dp => double.IsFinite(dp.Value))
+            .Select(dp => (dp.Series, new MetricPoint { Timestamp = bucketTs, Value = dp.Value })));
     }
 
     // ------------------------------------------------------------------

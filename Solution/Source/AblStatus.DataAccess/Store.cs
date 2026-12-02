@@ -24,16 +24,22 @@ public sealed class Store : IDisposable
         {
             DataSource = path,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
         }.ToString();
 
         var handler = new DbMigrationHandler(connectionString);
         handler.Migrate();
 
-        // Verify the database is reachable.
+        // WAL lets the collector's writer and page-load readers proceed
+        // concurrently instead of serializing on a single database lock (the
+        // default "delete" journal mode blocks readers for the duration of a
+        // write transaction). The mode is persisted in the database file, so it
+        // only needs to be set once; this also doubles as the reachability probe.
         using (var probe = new SqliteConnection(connectionString))
         {
             probe.Open();
+            using var cmd = probe.CreateCommand();
+            cmd.CommandText = "PRAGMA journal_mode = WAL;";
+            cmd.ExecuteScalar();
         }
 
         return new Store(connectionString);
@@ -48,25 +54,39 @@ public sealed class Store : IDisposable
     {
         var db = new SqliteConnection(_connectionString);
         db.Open();
+        // Wait up to 30s for the collector's in-flight commits instead of
+        // failing fast, so a page load never errors just because a tick is
+        // mid-commit.
+        using (var cmd = db.CreateCommand())
+        {
+            cmd.CommandText = "PRAGMA busy_timeout = 30000;";
+            cmd.ExecuteNonQuery();
+        }
         return db;
     }
 
     // ---- Metrics (history) ----
 
-    /// <summary>Appends points to a named series (series key includes service + metric).</summary>
-    public void WriteMetrics(string series, IEnumerable<MetricPoint> points)
+    /// <summary>
+    /// Appends points for many series in a single transaction (one commit total).
+    /// Use this for per-tick history writes: each commit is a journal write and
+    /// fsync, so batching is the difference between hundreds of disk round-trips
+    /// and one.
+    /// </summary>
+    public void WriteMetricsBatch(IEnumerable<(string Series, MetricPoint Point)> points)
     {
         using var db = Connect();
         using var tx = db.BeginTransaction();
         using var cmd = db.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = "INSERT OR REPLACE INTO metrics (series, ts, value) VALUES ($s, $t, $v);";
-        var pSeries = cmd.Parameters.AddWithValue("$s", series);
+        var pSeries = cmd.Parameters.AddWithValue("$s", "");
         var pTs = cmd.Parameters.AddWithValue("$t", "");
         var pValue = cmd.Parameters.AddWithValue("$v", 0.0);
 
-        foreach (var p in points)
+        foreach (var (series, p) in points)
         {
+            pSeries.Value = series;
             pTs.Value = p.Timestamp.ToUniversalTime().ToString("o");
             pValue.Value = p.Value;
             cmd.ExecuteNonQuery();
