@@ -34,6 +34,7 @@ public class Program
             options.PrometheusUrl,
             sp.GetRequiredService<Store>()));
         builder.Services.AddHostedService<CollectorService>();
+        builder.Services.AddHostedService<PruneService>();
 
         builder.Services
             .AddControllers()

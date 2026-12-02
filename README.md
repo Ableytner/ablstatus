@@ -132,8 +132,8 @@ Durations are single-segment strings (`30s`, `5m`, `24h`, `7d`, `1.5h`).
    5-minute bucket (idempotent — repeated ticks in a bucket overwrite).
 3. The public API reads the in-memory snapshot (no DB hit on the hot path);
    charts read from SQLite.
-4. Metric points older than `ABLSTATUS_PRUNE_AFTER` are pruned on a daily
-   cycle from the same background service.
+4. Metric points older than `ABLSTATUS_PRUNE_AFTER` are pruned by a dedicated
+   `PruneService`, which runs once at startup and then exactly once per day.
 5. The status banner is read from the mounted `/data/notice.json` file on
    every `GET /api/v1/notice` request; the file is hot-reloaded when its
    content changes.

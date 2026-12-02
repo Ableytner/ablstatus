@@ -5,8 +5,8 @@ using AblStatus.DataAccess;
 namespace AblStatus.Api.Services;
 
 /// <summary>
-/// Periodically collects data, persists metric points, backfills history on
-/// first run, and prunes old data.
+/// Periodically collects data, persists metric points, and backfills history on
+/// first run.
 /// </summary>
 public sealed class CollectorService(
     ICollector collector,
@@ -15,20 +15,11 @@ public sealed class CollectorService(
     AblStatusOptions options,
     ILogger<CollectorService> logger) : CyclicBackgroundService(logger)
 {
-    private TimeSpan _pruneEvery;
-    private DateTime _nextPrune;
-
     protected override string Name => nameof(CollectorService);
     protected override TimeSpan CycleTime => options.IntervalDuration;
 
     protected override async Task Initialize()
     {
-        // Prune at most once per day (the retention window is days, so more
-        // frequent pruning would not remove anything extra).
-        var pruneEvery = options.PruneAfterDuration / 24;
-        _pruneEvery = pruneEvery > TimeSpan.FromMinutes(1) ? pruneEvery : TimeSpan.FromMinutes(1);
-        _nextPrune = DateTime.UtcNow + _pruneEvery;
-
         // Backfill history so charts are populated on first run.
         try
         {
@@ -43,13 +34,6 @@ public sealed class CollectorService(
     protected override async Task Cyclic()
     {
         await TickAsync();
-
-        var now = DateTime.UtcNow;
-        if (now >= _nextPrune)
-        {
-            Prune();
-            _nextPrune = now + _pruneEvery;
-        }
     }
 
     private async Task TickAsync()
@@ -121,21 +105,5 @@ public sealed class CollectorService(
         }
 
         logger.LogInformation("backfilled {Span} of history for {Count} series", span, seriesCount);
-    }
-
-    private void Prune()
-    {
-        try
-        {
-            var n = store.PruneMetrics(DateTime.UtcNow - options.PruneAfterDuration);
-            if (n > 0)
-            {
-                logger.LogInformation("pruned {Count} metric points older than {Span}", n, options.PruneAfterDuration);
-            }
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "prune failed");
-        }
     }
 }
