@@ -40,11 +40,14 @@ public sealed class SnapshotReader(Store store)
             double? cpu = DpVal(dpMap, $"{id}:cpu");
             double? ram = DpVal(dpMap, $"{id}:ram");
             double? cpuCores = DpVal(dpMap, $"system:cpuByHost:{id}");
+            double? cpuTotal = DpVal(dpMap, $"system:cpuTotalByHost:{id}");
             double? ramUsed = DpVal(dpMap, $"system:ramByHost:{id}");
             double? ramTotal = DpVal(dpMap, $"system:ramTotalByHost:{id}");
 
             if (cpuCores.HasValue)
                 hostActuals.Add(Metric($"cpuByHost:{id}", "CPU cores", "cores", cpuCores, "cores", hidden: true));
+            if (cpuTotal.HasValue)
+                hostActuals.Add(Metric($"cpuTotalByHost:{id}", "CPU cores total", "cores", cpuTotal, "cores", hidden: true));
             if (ramUsed.HasValue)
                 hostActuals.Add(Metric($"ramByHost:{id}", "RAM used", "bytes", ramUsed, "bytes", hidden: true));
             if (ramTotal.HasValue)
@@ -81,8 +84,8 @@ public sealed class SnapshotReader(Store store)
             if (cpu.HasValue && cpu.Value >= 95) status = status.Worse(Status.Degraded);
 
             string? cpuDetail = null, ramDetail = null;
-            if (cpu.HasValue && cpuCores.HasValue)
-                cpuDetail = $"{cpu.Value / 100.0 * cpuCores.Value:0.00} / {cpuCores.Value:0} cores";
+            if (cpuCores.HasValue && cpuTotal.HasValue)
+                cpuDetail = $"{cpuCores.Value:0.00} / {cpuTotal.Value:0} cores";
             if (ram.HasValue && ramUsed.HasValue && ramTotal.HasValue)
                 ramDetail = $"{FmtBytes(ramUsed.Value)} / {FmtBytes(ramTotal.Value)}";
 

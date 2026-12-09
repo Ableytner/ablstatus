@@ -37,7 +37,11 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var hostCpuQ = QueryAsync("100 - avg(rate(node_cpu_seconds_total{mode=\"idle\"}[5m])) by (instance) * 100", ct);
         var hostRamQ = QueryAsync("(1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100", ct);
         var hostDiskQ = QueryAsync($"(1 - node_filesystem_avail_bytes{{{DiskFlt}}} / node_filesystem_size_bytes{{{DiskFlt}}}) * 100", ct);
-        var hostCpuCoresQ = QueryAsync("count(node_cpu_seconds_total{mode=\"idle\"}) by (instance)", ct);
+        // Current cores in use per host (the live value behind the CPU %),
+        // mirroring ramByHost = used bytes. The total core count is the upper
+        // bound, like ramTotalByHost.
+        var hostCpuCoresQ = QueryAsync("sum(rate(node_cpu_seconds_total{mode!=\"idle\"}[5m])) by (instance)", ct);
+        var hostCpuTotalQ = QueryAsync("count(node_cpu_seconds_total{mode=\"idle\"}) by (instance)", ct);
         var hostRamTotalQ = QueryAsync("node_memory_MemTotal_bytes", ct);
         var hostRamUsedQ = QueryAsync("node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes", ct);
         var hostDiskTotalQ = QueryAsync($"node_filesystem_size_bytes{{{DiskFlt}}}", ct);
@@ -69,7 +73,7 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var contRamQ = QueryAsync("container_memory_working_set_bytes{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}", ct);
 
         await Task.WhenAll(
-            hostsQ, hostCpuQ, hostRamQ, hostDiskQ, hostCpuCoresQ, hostRamTotalQ, hostRamUsedQ, hostDiskTotalQ, hostDiskUsedQ,
+            hostsQ, hostCpuQ, hostRamQ, hostDiskQ, hostCpuCoresQ, hostCpuTotalQ, hostRamTotalQ, hostRamUsedQ, hostDiskTotalQ, hostDiskUsedQ,
             depSpecQ, depAvailQ, depRestartsQ, k8sCpuQ, k8sRamQ,
             gpuUtilQ, gpuVramUsedQ, gpuVramTotalQ, gpuTempQ, gpuPowerQ,
             etcdQ, certsQ, nodesQ,
@@ -83,6 +87,7 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var hostRam = await hostRamQ;
         var hostDisk = await hostDiskQ;
         var hostCpuCores = await hostCpuCoresQ;
+        var hostCpuTotal = await hostCpuTotalQ;
         var hostRamTotal = await hostRamTotalQ;
         var hostRamUsed = await hostRamUsedQ;
         var hostDiskTotal = await hostDiskTotalQ;
@@ -129,12 +134,14 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             var cpu = Val(hostCpu, r => r.Labels.GetValueOrDefault("instance") == host);
             var ram = Val(hostRam, r => r.Labels.GetValueOrDefault("instance") == host);
             var cpuCores = Val(hostCpuCores, r => r.Labels.GetValueOrDefault("instance") == host);
+            var cpuTotal = Val(hostCpuTotal, r => r.Labels.GetValueOrDefault("instance") == host);
             var ramTotal = Val(hostRamTotal, r => r.Labels.GetValueOrDefault("instance") == host);
             var ramUsed = Val(hostRamUsed, r => r.Labels.GetValueOrDefault("instance") == host);
 
             if (cpu.HasValue) AddDp(datapoints, $"{id}:cpu", now, cpu.Value);
             if (ram.HasValue) AddDp(datapoints, $"{id}:ram", now, ram.Value);
             if (cpuCores.HasValue) AddDp(datapoints, $"system:cpuByHost:{id}", now, cpuCores.Value);
+            if (cpuTotal.HasValue) AddDp(datapoints, $"system:cpuTotalByHost:{id}", now, cpuTotal.Value);
             if (ramUsed.HasValue) AddDp(datapoints, $"system:ramByHost:{id}", now, ramUsed.Value);
             if (ramTotal.HasValue) AddDp(datapoints, $"system:ramTotalByHost:{id}", now, ramTotal.Value);
 
@@ -426,6 +433,7 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                 keys.Add($"system:ramByHost:{h}");
                 keys.Add($"system:cpuByHost:{h}");
                 keys.Add($"system:ramTotalByHost:{h}");
+                keys.Add($"system:cpuTotalByHost:{h}");
             }
 
             try
@@ -522,6 +530,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                 return (HostRamUsed(metric["ramByHost:".Length..]), v => v);
             if (metric.StartsWith("cpuByHost:", StringComparison.Ordinal))
                 return (HostCpuCores(metric["cpuByHost:".Length..]), v => v);
+            if (metric.StartsWith("cpuTotalByHost:", StringComparison.Ordinal))
+                return (HostCpuTotal(metric["cpuTotalByHost:".Length..]), v => v);
             if (metric.StartsWith("ramTotalByHost:", StringComparison.Ordinal))
                 return (HostRamTotal(metric["ramTotalByHost:".Length..]), v => v);
             switch (metric)
@@ -706,6 +716,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         $"node_memory_MemTotal_bytes{{instance=~\"{HostInstance(host)}\"}}";
     private static string HostCpuCores(string host) =>
         $"sum(rate(node_cpu_seconds_total{{mode!=\"idle\",instance=~\"{HostInstance(host)}\"}}[5m]))";
+    private static string HostCpuTotal(string host) =>
+        $"count(node_cpu_seconds_total{{mode=\"idle\",instance=~\"{HostInstance(host)}\"}})";
     private static string GpuVramPct() =>
         "amd_gpu_used_vram / amd_gpu_total_vram * 100";
     private static string EtcdSnapshot() =>
