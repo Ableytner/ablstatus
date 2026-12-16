@@ -10,7 +10,7 @@ public class Host
     public DateTime UpdatedAt { get; set; }
 }
 
-/// <summary>A Kubernetes deployment (raw data, no display shaping).</summary>
+/// <summary>A Kubernetes workload (deployment or statefulset; raw data, no display shaping).</summary>
 public class KubernetesService
 {
     public string Id { get; set; } = "";

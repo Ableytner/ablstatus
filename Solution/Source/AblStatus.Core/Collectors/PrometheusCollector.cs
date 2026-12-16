@@ -49,7 +49,10 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
         var depSpecQ = QueryAsync("kube_deployment_spec_replicas", ct);
         var depAvailQ = QueryAsync("kube_deployment_status_replicas_available", ct);
+        var stsSpecQ = QueryAsync("kube_statefulset_replicas", ct);
+        var stsAvailQ = QueryAsync("kube_statefulset_status_replicas_ready", ct);
         var depRestartsQ = QueryAsync("sum by (namespace, pod) (kube_pod_container_status_restarts_total)", ct);
+        var podInfoQ = QueryAsync("kube_pod_info", ct);
         var k8sCpuQ = QueryAsync(K8sCpuByWorkload(), ct);
         var k8sRamQ = QueryAsync(K8sRamByWorkload(), ct);
 
@@ -74,7 +77,7 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
         await Task.WhenAll(
             hostsQ, hostCpuQ, hostRamQ, hostDiskQ, hostCpuCoresQ, hostCpuTotalQ, hostRamTotalQ, hostRamUsedQ, hostDiskTotalQ, hostDiskUsedQ,
-            depSpecQ, depAvailQ, depRestartsQ, k8sCpuQ, k8sRamQ,
+            depSpecQ, depAvailQ, stsSpecQ, stsAvailQ, depRestartsQ, podInfoQ, k8sCpuQ, k8sRamQ,
             gpuUtilQ, gpuVramUsedQ, gpuVramTotalQ, gpuTempQ, gpuPowerQ,
             etcdQ, certsQ, nodesQ,
             clusterCpuCoresQ, clusterRamQ, livePodsQ,
@@ -94,7 +97,10 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var hostDiskUsed = await hostDiskUsedQ;
         var depSpec = await depSpecQ;
         var depAvail = await depAvailQ;
+        var stsSpec = await stsSpecQ;
+        var stsAvail = await stsAvailQ;
         var depRestarts = await depRestartsQ;
+        var podInfo = await podInfoQ;
         var k8sCpu = await k8sCpuQ;
         var k8sRam = await k8sRamQ;
         var gpuUtil = await gpuUtilQ;
@@ -167,14 +173,41 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             }
         }
 
-        // ---- kubernetes deployments ----
+        // ---- kubernetes workloads (deployments + statefulsets) ----
+        // Pod → workload join from kube_pod_info: attributes restarts to the
+        // owning deployment/statefulset by workload kind instead of parsing
+        // pod names (which fails for statefulset pods like "open-webui-0").
+        var podWorkload = new Dictionary<string, (string ns, string name, string kind)>();
+        foreach (var r in podInfo)
+        {
+            var pod = r.Labels.GetValueOrDefault("pod");
+            var ns = r.Labels.GetValueOrDefault("namespace");
+            var name = r.Labels.GetValueOrDefault("created_by_name");
+            var kind = r.Labels.GetValueOrDefault("created_by_kind");
+            if (string.IsNullOrEmpty(pod) || string.IsNullOrEmpty(ns) || string.IsNullOrEmpty(name) || string.IsNullOrEmpty(kind)) continue;
+            podWorkload[pod!] = (ns!, name!, kind!);
+        }
+
         var podsByDep = new Dictionary<(string ns, string dep), double>();
         foreach (var r in depRestarts)
         {
             var pod = r.Labels.GetValueOrDefault("pod");
             var ns = r.Labels.GetValueOrDefault("namespace");
             if (string.IsNullOrEmpty(pod) || string.IsNullOrEmpty(ns)) continue;
-            var dep = DeploymentFromPod(pod);
+            string? dep = null;
+            if (podWorkload.TryGetValue(pod!, out var w))
+            {
+                dep = w.kind switch
+                {
+                    "ReplicaSet" => DeploymentFromReplicaSet(w.name),
+                    "StatefulSet" => w.name,
+                    _ => null,
+                };
+            }
+            else
+            {
+                dep = DeploymentFromPod(pod!); // fallback: pod-name heuristic
+            }
             if (dep is null) continue;
             var key = (ns, dep);
             podsByDep[key] = podsByDep.GetValueOrDefault(key) + r.Value;
@@ -183,24 +216,43 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var k8sCpuByDep = WorkloadToDep(k8sCpu);
         var k8sRamByDep = WorkloadToDep(k8sRam);
 
-        var depKeys = depSpec
-            .Select(r => (ns: r.Labels.GetValueOrDefault("namespace"), dep: r.Labels.GetValueOrDefault("deployment")))
-            .Where(t => !string.IsNullOrEmpty(t.dep) && !string.IsNullOrEmpty(t.ns))
-            .Select(t => (ns: t.ns!, dep: t.dep!))
-            .Distinct()
-            .OrderBy(t => t.ns, StringComparer.Ordinal).ThenBy(t => t.dep, StringComparer.Ordinal);
+        var workloadKeys = new List<(string ns, string name, string kind)>();
+        var seenWorkloads = new HashSet<(string, string)>();
+        foreach (var r in depSpec)
+        {
+            var ns = r.Labels.GetValueOrDefault("namespace");
+            var name = r.Labels.GetValueOrDefault("deployment");
+            if (string.IsNullOrEmpty(ns) || string.IsNullOrEmpty(name)) continue;
+            if (seenWorkloads.Add((ns!, name!)))
+                workloadKeys.Add((ns!, name!, "Deployment"));
+        }
+        foreach (var r in stsSpec)
+        {
+            var ns = r.Labels.GetValueOrDefault("namespace");
+            var name = r.Labels.GetValueOrDefault("statefulset");
+            if (string.IsNullOrEmpty(ns) || string.IsNullOrEmpty(name)) continue;
+            if (seenWorkloads.Add((ns!, name!)))
+                workloadKeys.Add((ns!, name!, "StatefulSet"));
+        }
+        workloadKeys.Sort((a, b) =>
+            a.ns != b.ns ? StringComparer.Ordinal.Compare(a.ns, b.ns)
+            : StringComparer.Ordinal.Compare(a.name, b.name));
 
         var k8sEntities = new List<KubernetesService>();
-        foreach (var (ns, dep) in depKeys)
+        foreach (var (ns, name, kind) in workloadKeys)
         {
-            var spec = depSpec.FirstOrDefault(r => r.Labels.GetValueOrDefault("namespace") == ns && r.Labels.GetValueOrDefault("deployment") == dep)?.Value ?? 0;
-            var avail = depAvail.FirstOrDefault(r => r.Labels.GetValueOrDefault("namespace") == ns && r.Labels.GetValueOrDefault("deployment") == dep)?.Value ?? 0;
-            var restarts = podsByDep.GetValueOrDefault((ns, dep));
-            var cpu = k8sCpuByDep.GetValueOrDefault((ns, dep));
-            var ram = k8sRamByDep.GetValueOrDefault((ns, dep));
+            var spec = kind == "Deployment"
+                ? depSpec.FirstOrDefault(r => r.Labels.GetValueOrDefault("namespace") == ns && r.Labels.GetValueOrDefault("deployment") == name)?.Value ?? 0
+                : stsSpec.FirstOrDefault(r => r.Labels.GetValueOrDefault("namespace") == ns && r.Labels.GetValueOrDefault("statefulset") == name)?.Value ?? 0;
+            var avail = kind == "Deployment"
+                ? depAvail.FirstOrDefault(r => r.Labels.GetValueOrDefault("namespace") == ns && r.Labels.GetValueOrDefault("deployment") == name)?.Value ?? 0
+                : stsAvail.FirstOrDefault(r => r.Labels.GetValueOrDefault("namespace") == ns && r.Labels.GetValueOrDefault("statefulset") == name)?.Value ?? 0;
+            var restarts = podsByDep.GetValueOrDefault((ns, name));
+            var cpu = k8sCpuByDep.GetValueOrDefault((ns, name));
+            var ram = k8sRamByDep.GetValueOrDefault((ns, name));
 
             // Grace-period state: carried forward from the previous DB row.
-            var prev = prevK8sMap.GetValueOrDefault((ns, dep));
+            var prev = prevK8sMap.GetValueOrDefault((ns, name));
             var replicasDown = avail < spec;
             var newRestart = prev is not null && restarts > prev.Restarts;
             DateTime? lastProblemAt;
@@ -211,7 +263,7 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
             k8sEntities.Add(new KubernetesService
             {
-                Id = dep,
+                Id = name,
                 Namespace = ns,
                 Spec = (int)spec,
                 Available = (int)avail,
@@ -222,10 +274,10 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                 UpdatedAt = now,
             });
 
-            AddDp(datapoints, $"{dep}:replicas", now, avail, spec);
-            AddDp(datapoints, $"{dep}:cpu", now, cpu);
-            AddDp(datapoints, $"{dep}:ram", now, ram);
-            AddDp(datapoints, $"{dep}:restarts", now, restarts);
+            AddDp(datapoints, $"{name}:replicas", now, avail, spec);
+            AddDp(datapoints, $"{name}:cpu", now, cpu);
+            AddDp(datapoints, $"{name}:ram", now, ram);
+            AddDp(datapoints, $"{name}:restarts", now, restarts);
         }
 
         // ---- gpu ----
@@ -446,6 +498,23 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                         keys.Add($"{dep}:replicas");
                         keys.Add($"{dep}:cpu");
                         keys.Add($"{dep}:ram");
+                        keys.Add($"{dep}:restarts");
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                foreach (var r in QueryAsync("kube_statefulset_replicas", CancellationToken.None).GetAwaiter().GetResult())
+                {
+                    var sts = r.Labels.GetValueOrDefault("statefulset");
+                    if (!string.IsNullOrEmpty(sts))
+                    {
+                        keys.Add($"{sts}:replicas");
+                        keys.Add($"{sts}:cpu");
+                        keys.Add($"{sts}:ram");
+                        keys.Add($"{sts}:restarts");
                     }
                 }
             }
@@ -586,15 +655,25 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
         if (metric is "replicas" or "restarts" or "cpu" or "ram")
         {
-            var isDep = K8sDeploymentIds().Contains(id);
-            if (isDep)
+            var kind = K8sWorkloadKinds().GetValueOrDefault(id);
+            if (kind == "Deployment")
             {
                 switch (metric)
                 {
                     case "replicas": return ($"sum(kube_deployment_status_replicas_available{{deployment=\"{id}\"}})", v => v);
-                    case "restarts": return ($"sum(kube_pod_container_status_restarts_total{{deployment=\"{id}\"}})", v => v);
+                    case "restarts": return (K8sDepRestarts(id), v => v);
                     case "cpu": return (K8sDepCpu(id), v => v);
                     case "ram": return (K8sDepRam(id), v => v);
+                }
+            }
+            if (kind == "StatefulSet")
+            {
+                switch (metric)
+                {
+                    case "replicas": return ($"sum(kube_statefulset_status_replicas_ready{{statefulset=\"{id}\"}})", v => v);
+                    case "restarts": return (K8sStsRestarts(id), v => v);
+                    case "cpu": return (K8sStsCpu(id), v => v);
+                    case "ram": return (K8sStsRam(id), v => v);
                 }
             }
         }
@@ -608,22 +687,27 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         return (null, v => v);
     }
 
-    private HashSet<string>? _k8sDepIds;
-    private HashSet<string> K8sDeploymentIds()
+    private Dictionary<string, string>? _k8sWorkloadKinds;
+    private Dictionary<string, string> K8sWorkloadKinds()
     {
-        if (_k8sDepIds is not null) return _k8sDepIds;
-        var set = new HashSet<string>();
+        if (_k8sWorkloadKinds is not null) return _k8sWorkloadKinds;
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
         try
         {
             foreach (var r in QueryAsync("kube_deployment_spec_replicas", CancellationToken.None).GetAwaiter().GetResult())
             {
                 var dep = r.Labels.GetValueOrDefault("deployment");
-                if (!string.IsNullOrEmpty(dep)) set.Add(dep!);
+                if (!string.IsNullOrEmpty(dep)) map.TryAdd(dep!, "Deployment");
+            }
+            foreach (var r in QueryAsync("kube_statefulset_replicas", CancellationToken.None).GetAwaiter().GetResult())
+            {
+                var sts = r.Labels.GetValueOrDefault("statefulset");
+                if (!string.IsNullOrEmpty(sts)) map.TryAdd(sts!, "StatefulSet");
             }
         }
         catch { }
-        _k8sDepIds = set;
-        return set;
+        _k8sWorkloadKinds = map;
+        return map;
     }
 
     private static string K8sDepCpu(string dep) =>
@@ -631,6 +715,23 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
     private static string K8sDepRam(string dep) =>
         $"sum(({K8sRamByWorkload()} and on(created_by_name) (kube_pod_info{{created_by_name=~\"{dep}-[0-9a-f]{{6,}}\"}})))";
+
+    // The restarts counter is per (pod, container) and carries no workload
+    // label, so it is joined to kube_pod_info on (namespace, pod). The join
+    // uses multiplication rather than "and": set operations only allow
+    // one-to-one matching (no group_left), while * permits many-to-one.
+    // kube_pod_info values are 1, so the product filters without scaling.
+    private static string K8sDepRestarts(string dep) =>
+        $"sum(kube_pod_container_status_restarts_total * on(namespace, pod) group_left() (kube_pod_info{{created_by_kind=\"ReplicaSet\", created_by_name=~\"^{dep}-[0-9a-f]{{6,}}$\"}}))";
+
+    private static string K8sStsRestarts(string sts) =>
+        $"sum(kube_pod_container_status_restarts_total * on(namespace, pod) group_left() (kube_pod_info{{created_by_kind=\"StatefulSet\", created_by_name=\"{sts}\"}}))";
+
+    private static string K8sStsCpu(string sts) =>
+        $"sum(({K8sCpuByWorkload()} and on(created_by_name) (kube_pod_info{{created_by_name=\"{sts}\"}})))";
+
+    private static string K8sStsRam(string sts) =>
+        $"sum(({K8sRamByWorkload()} and on(created_by_name) (kube_pod_info{{created_by_name=\"{sts}\"}})))";
 
     private static string ContSelector(string id)
     {

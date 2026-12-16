@@ -185,7 +185,7 @@ It produces five groups:
 | Group | Services | Metrics (series key → display) |
 |---|---|---|
 | `hosts` | one per node-exporter `instance` | `cpu`, `ram`, `disk` (%) |
-| `kubernetes` | one per `kube_deployment_*` deployment | `replicas`, `replicasSpec`, `restarts` |
+| `kubernetes` | one per `kube_deployment_*` deployment and `kube_statefulset_*` statefulset | `replicas`, `replicasSpec`, `restarts` |
 | `containers` | one per Docker container on **both** hosts (cAdvisor, keyed by `instance` + `name`) | `cpu` (cores), `ram` (bytes) |
 | `gpu` | the GPU | `util`, `vram`, `temp`, `power` |
 | `k3s` | the cluster | `nodes`, `etcdSnapshot`, `certDays` |
