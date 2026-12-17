@@ -30,4 +30,9 @@ public class Metric
     /// chart panel (e.g. the byte actuals behind a percentage series).
     /// </summary>
     public bool Hidden { get; set; }
+    /// <summary>
+    /// Rendered as a stat card only — no chart panel on the service detail
+    /// page (e.g. a 7-day aggregate with no meaningful per-range history).
+    /// </summary>
+    public bool CardOnly { get; set; }
 }

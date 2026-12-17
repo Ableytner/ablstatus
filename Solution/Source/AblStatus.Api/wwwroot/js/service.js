@@ -90,8 +90,10 @@
 
   // Build one chart panel per metric. Called once; the range picker only
   // re-fetches data into these boxes, it does not rebuild the layout.
+  // Card-only metrics (e.g. a fixed 7-day aggregate) get a stat card but no
+  // chart panel.
   function visibleMetrics() {
-    return (svc.metrics || []).filter((m) => !m.hidden);
+    return (svc.metrics || []).filter((m) => !m.hidden && !m.cardOnly);
   }
 
   function buildChartPanels() {

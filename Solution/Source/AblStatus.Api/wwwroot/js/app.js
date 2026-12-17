@@ -140,10 +140,13 @@
   }
 
   // ---------- groups ----------
-  // Groups whose overview table shows only a fixed set of columns. Hosts carry
-  // per-disk metrics that differ per host; the generic union would bloat the
-  // table. The full disk list lives on each host's detail page.
-  const GROUP_COLUMNS = { hosts: ["cpu", "ram", "disk"] };
+  // Groups whose overview table shows only a fixed set of columns.
+  const GROUP_COLUMNS = {
+    hosts: ["cpu", "ram", "disk"],
+    containers: ["cpu", "ram", "restarts"],
+    gpu: ["util", "vram", "temp", "power"],
+    k3s: ["nodes", "pods"],
+  };
 
   function groupColumns(g) {
     const allowed = GROUP_COLUMNS[g.id];

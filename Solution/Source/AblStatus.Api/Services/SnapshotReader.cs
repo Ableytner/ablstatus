@@ -169,6 +169,11 @@ public sealed class SnapshotReader(Store store)
             double? gPower = latest.Gpus.Values.Where(g => g.PowerWatts.HasValue).Select(g => g.PowerWatts!.Value).DefaultIfEmpty().Max();
             var gpuUpdated = latest.Gpus.Values.Select(g => g.FetchedAt).DefaultIfEmpty().Max();
 
+            // 7-day energy: the prune window, so this always covers all
+            // retained data. Card only — a fixed 7-day aggregate has no
+            // meaningful per-range history to chart.
+            var energy7d = store.ReadGpuEnergyKwh(now - TimeSpan.FromDays(7));
+
             services.Add(new Service
             {
                 Id = "gpu",
@@ -184,6 +189,7 @@ public sealed class SnapshotReader(Store store)
                     Metric("vram", "VRAM", "pct", gVramPct, "%"),
                     Metric("temp", "Temp", "c", gTemp, "°C"),
                     Metric("power", "Power", "w", gPower, "W"),
+                    Metric("energy7d", "Power used (7d)", "kwh", energy7d, "kWh", cardOnly: true),
                 },
             });
         }
@@ -241,6 +247,21 @@ public sealed class SnapshotReader(Store store)
             // events, not just the last hour).
             var restarts = latest.Events.Where(e => e.Kind == "docker" && e.Entity == n && e.Host == inst && e.Type == "recreate").Sum(e => (double)e.Counter);
 
+            var dockerMetrics = new List<Metric>
+            {
+                Metric("cpu", "CPU", "cores", d.CpuUtilization, "cores"),
+                Metric("ram", "RAM", "bytes", d.RamUtilization, "B"),
+                Metric("restarts", "Restarts", "num", restarts, null),
+            };
+
+            // Token suppliers (the tokens table is keyed by container name):
+            // the cumulative total, restart-safe across the supplier's own
+            // restarts.
+            if (latest.Tokens.TryGetValue(n, out var tok) && tok.TotalTokens.HasValue)
+            {
+                dockerMetrics.Add(Metric("tokens", "Total tokens", "tokens", tok.TotalTokens.Value, "tokens"));
+            }
+
             services.Add(new Service
             {
                 Id = id,
@@ -250,12 +271,7 @@ public sealed class SnapshotReader(Store store)
                 Status = status,
                 Uptime = 100.0,
                 Updated = d.FetchedAt,
-                Metrics = new List<Metric>
-                {
-                    Metric("cpu", "CPU", "cores", d.CpuUtilization, "cores"),
-                    Metric("ram", "RAM", "bytes", d.RamUtilization, "B"),
-                    Metric("restarts", "Restarts", "num", restarts, null),
-                },
+                Metrics = dockerMetrics,
             });
         }
 
@@ -351,7 +367,7 @@ public sealed class SnapshotReader(Store store)
 
     // ---- helpers ----
 
-    private static Metric Metric(string name, string label, string format, double? value, string? unit, double? value2 = null, string? detail = null, bool hidden = false) => new()
+    private static Metric Metric(string name, string label, string format, double? value, string? unit, double? value2 = null, string? detail = null, bool hidden = false, bool cardOnly = false) => new()
     {
         Name = name,
         Label = label,
@@ -361,6 +377,7 @@ public sealed class SnapshotReader(Store store)
         Unit = unit,
         Detail = detail,
         Hidden = hidden,
+        CardOnly = cardOnly,
     };
 
     private static string FmtBytes(double v)

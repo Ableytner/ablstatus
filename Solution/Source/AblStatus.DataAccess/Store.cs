@@ -349,6 +349,55 @@ public sealed class Store : IDisposable
         return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
     }
 
+    /// <summary>
+    /// GPU energy (kWh) integrated over [since, now]. Each stored tick is the
+    /// average power draw over its frame, so the integral is a zero-order-hold
+    /// (rectangular) sum: watts × frame length, where a frame runs from the tick
+    /// to the next one (the last tick's frame runs to now, capped at 5 minutes
+    /// so a collector gap does not bill idle power at full duration). Power is
+    /// summed across all GPUs per tick. Returns null when no power data exists
+    /// in the window.
+    /// </summary>
+    public double? ReadGpuEnergyKwh(DateTime since)
+    {
+        using var db = Connect();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText =
+            "SELECT fetched_at, SUM(power_watts) FROM gpus " +
+            "WHERE fetched_at >= $since AND power_watts IS NOT NULL " +
+            "GROUP BY fetched_at ORDER BY fetched_at ASC;";
+        cmd.Parameters.AddWithValue("$since", since.ToUniversalTime().ToString("o"));
+
+        var frames = new List<(DateTime At, double Watts)>();
+        using (var reader = cmd.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                frames.Add((ParseTs(reader, 0), reader.GetDouble(1)));
+            }
+        }
+        if (frames.Count == 0)
+        {
+            return null;
+        }
+
+        var now = DateTime.UtcNow;
+        double joules = 0;
+        for (var i = 0; i < frames.Count; i++)
+        {
+            var end = i + 1 < frames.Count ? frames[i + 1].At : now;
+            var dt = (end - frames[i].At).TotalSeconds;
+            if (i + 1 == frames.Count)
+            {
+                // Cap the open (last) frame so a long collector gap does not
+                // overstate energy.
+                dt = Math.Min(dt, 300);
+            }
+            joules += frames[i].Watts * dt;
+        }
+        return joules / 3_600_000.0;
+    }
+
     // ------------------------------------------------------------------
     // Read: historical series (for /series)
     // ------------------------------------------------------------------
@@ -712,6 +761,15 @@ public sealed class Store : IDisposable
                 var mp = metric.Length == prefix.Length ? "/" : metric[(prefix.Length + 1)..];
                 var column = prefix == "diskUsed" ? "used_bytes" : prefix == "diskTotal" ? "total_bytes" : "used_bytes * 100.0 / NULLIF(total_bytes, 0)";
                 target = TableTarget("disks", column, "host = $a AND mount = $b", "$a", id, "$b", mp);
+                return true;
+            }
+
+            // Token suppliers: the tokens table is keyed by the supplier's
+            // container name, which is the frontend id. total_tokens is a
+            // cumulative counter (bucketed as MAX at read time).
+            if (metric == "tokens")
+            {
+                target = TableTarget("tokens", "total_tokens", "name = $a", "$a", id);
                 return true;
             }
 
