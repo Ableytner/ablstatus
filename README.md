@@ -186,7 +186,7 @@ It produces five groups:
 |---|---|---|
 | `hosts` | one per node-exporter `instance` | `cpu`, `ram`, `disk` (%) |
 | `kubernetes` | one per `kube_deployment_*` deployment and `kube_statefulset_*` statefulset | `replicas`, `replicasSpec`, `restarts` |
-| `containers` | one per Docker container on **both** hosts (cAdvisor, keyed by `instance` + `name`) | `cpu` (cores), `ram` (bytes) |
+| `containers` | one per Docker container on **both** hosts (cAdvisor, keyed by `instance` + `name`) | `cpu` (cores), `ram` (bytes), `restarts` |
 | `gpu` | the GPU | `util`, `vram`, `temp`, `power` |
 | `k3s` | the cluster | `nodes`, `etcdSnapshot`, `certDays` |
 
@@ -194,7 +194,9 @@ System-level metrics (the overview stat cards + activity chart) are
 `system:cpu` (cluster CPU, average across hosts) and `system:gpuUtil`.
 
 Service status is derived from the metric values (e.g. a deployment is
-`degraded` when `restarts > 0`), not from a separate health probe.
+`degraded` when `restarts > 0`), not from a separate health probe. A
+container shows `degraded` for 1h after a detected restart, mirroring the
+k8s grace rule.
 
 **History.** `PrometheusCollector` implements `IBackfillable`, so on first run
 each series is seeded from `query_range` over `ABLSTATUS_BACKFILL` (default
@@ -212,9 +214,18 @@ accumulate. After that, the normal 30s tick persists one point per metric.
   `instance` + `name`. A container name that is unique across hosts keeps a
   plain `name` id (e.g. `jellyfin`); a name that exists on more than one host
   gets an `instance+name` id (e.g. `fith+cadvisor`) so its series never mix.
-- **Restart history** accumulates via ticks (the metric is a monotonic counter
-  with no `deployment` label to range-query); **replica** and **container**
-  history are backfilled directly (cAdvisor's `name` label is stable).
+- **Restart history** accumulates via ticks: k8s restarts come from a monotonic
+  counter with no `deployment` label to range-query, and container restarts
+  are *derived* — cAdvisor exposes no docker restart counter, only the
+  `container_start_time_seconds` gauge, so the collector increments the count
+  whenever the start time changes between ticks. Neither is backfillable;
+  **replica** and **container** CPU/RAM history are backfilled directly
+  (cAdvisor's `name` label is stable).
+- **Container restart state is durable across `compose down && up`**: the
+  cumulative count and last-seen start time live in the `counters` table keyed
+  by container id, so a container that is stopped and recreated with the same
+  name keeps its count (and registers one restart). A name change re-baselines
+  at 0. Restarts while the dashboard is down collapse into one detected change.
 
 ### The `ICollector` interface
 

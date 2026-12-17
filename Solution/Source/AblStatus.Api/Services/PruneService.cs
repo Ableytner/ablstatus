@@ -21,7 +21,7 @@ public sealed class PruneService(
     {
         try
         {
-            var n = store.PruneMetrics(DateTime.UtcNow - options.PruneAfterDuration);
+            var n = store.PruneAll(DateTime.UtcNow - options.PruneAfterDuration);
             if (n > 0)
             {
                 logger.LogInformation("pruned {Count} metric points older than {Span}", n, options.PruneAfterDuration);

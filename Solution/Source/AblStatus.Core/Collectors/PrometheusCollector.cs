@@ -7,13 +7,14 @@ using AblStatus.DataAccess.Models;
 namespace AblStatus.Core.Collectors;
 
 /// <summary>
-/// Reads homelab metrics from a Prometheus-compatible HTTP API and persists
-/// raw entities + datapoints to the <see cref="Store"/>. It knows nothing about
-/// display shaping (labels, formats, units, status, grouping) — that is the
-/// Reader's job. <see cref="IBackfillable"/> seeds chart history straight from
-/// Prometheus on first run.
+/// Reads homelab metrics from a Prometheus-compatible HTTP API and persists one
+/// <see cref="TickData"/> per fetch (bucketed wide rows + events) to the
+/// <see cref="Store"/>. It knows nothing about display shaping (labels, formats,
+/// units, status, grouping) — that is the Reader's job. Events (restarts,
+/// recreates, scales, host restarts) are computed here by comparing the current
+/// fetch against the previous stored state.
 /// </summary>
-public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store store) : ICollector, IBackfillable
+public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store store) : ICollector
 {
     private readonly HttpClient _http = http;
     private readonly string _baseUrl = baseUrl.TrimEnd('/');
@@ -22,30 +23,27 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
     public string Name => "prometheus";
 
     // ------------------------------------------------------------------
-    // Live collection: fetch raw → build entities + datapoints → persist
+    // Live collection: fetch raw → build rows + compute events → persist
     // ------------------------------------------------------------------
 
     public async Task CollectAsync(CancellationToken ct = default)
     {
-        // Read previous entities from the DB for grace-period state (last_problem_at, restarts).
-        var (_, prevK8s, _, _, _) = _store.ReadEntities();
-        var prevK8sMap = prevK8s.ToDictionary(k => (k.Namespace, k.Id));
-
         // Fire every instant query in parallel: each query is independent, so
         // the tick's Prometheus latency is the slowest query, not the sum.
         var hostsQ = QueryAsync("up{job=~\"node-exporter.*\"}", ct);
         var hostCpuQ = QueryAsync("100 - avg(rate(node_cpu_seconds_total{mode=\"idle\"}[5m])) by (instance) * 100", ct);
         var hostRamQ = QueryAsync("(1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100", ct);
         var hostDiskQ = QueryAsync($"(1 - node_filesystem_avail_bytes{{{DiskFlt}}} / node_filesystem_size_bytes{{{DiskFlt}}}) * 100", ct);
-        // Current cores in use per host (the live value behind the CPU %),
-        // mirroring ramByHost = used bytes. The total core count is the upper
-        // bound, like ramTotalByHost.
+        // Current cores in use per host (the live value behind the CPU %);
+        // the total core count is the upper bound.
         var hostCpuCoresQ = QueryAsync("sum(rate(node_cpu_seconds_total{mode!=\"idle\"}[5m])) by (instance)", ct);
         var hostCpuTotalQ = QueryAsync("count(node_cpu_seconds_total{mode=\"idle\"}) by (instance)", ct);
         var hostRamTotalQ = QueryAsync("node_memory_MemTotal_bytes", ct);
         var hostRamUsedQ = QueryAsync("node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes", ct);
         var hostDiskTotalQ = QueryAsync($"node_filesystem_size_bytes{{{DiskFlt}}}", ct);
         var hostDiskUsedQ = QueryAsync($"node_filesystem_size_bytes{{{DiskFlt}}} - node_filesystem_avail_bytes{{{DiskFlt}}}", ct);
+        // Boot time is internal-only (host-restart detection); not a chart series.
+        var hostBootQ = QueryAsync("node_boot_time_seconds", ct);
 
         var depSpecQ = QueryAsync("kube_deployment_spec_replicas", ct);
         var depAvailQ = QueryAsync("kube_deployment_status_replicas_available", ct);
@@ -66,23 +64,25 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var certsQ = QueryAsync("k3s_certificate_expiration_seconds", ct);
         var nodesQ = QueryAsync("kube_node_status_condition{condition=\"Ready\"}", ct);
 
-        var clusterCpuCoresQ = QueryAsync("sum(rate(node_cpu_seconds_total{job=~\"node-exporter.*\", mode!=\"idle\"}[5m]))", ct);
-        var clusterRamQ = QueryAsync("sum(node_memory_MemTotal_bytes{job=~\"node-exporter.*\"}) - sum(node_memory_MemAvailable_bytes{job=~\"node-exporter.*\"})", ct);
         var livePodsQ = QueryAsync("count(kube_pod_info)", ct);
 
         var llamacppTokensQ = QueryAsync("sum(llamacpp:tokens_predicted_total)", ct);
 
         var contCpuQ = QueryAsync("sum by (instance, name) (rate(container_cpu_usage_seconds_total{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}[5m]))", ct);
         var contRamQ = QueryAsync("container_memory_working_set_bytes{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}", ct);
+        // Start-time gauge: jumps whenever a container restarts. cAdvisor exposes no
+        // restart counter for docker, so recreates are detected as start-time changes
+        // between ticks (the durable baseline lives in the previous row's fetched_at).
+        var contStartQ = QueryAsync("container_start_time_seconds{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}", ct);
 
         await Task.WhenAll(
-            hostsQ, hostCpuQ, hostRamQ, hostDiskQ, hostCpuCoresQ, hostCpuTotalQ, hostRamTotalQ, hostRamUsedQ, hostDiskTotalQ, hostDiskUsedQ,
+            hostsQ, hostCpuQ, hostRamQ, hostDiskQ, hostCpuCoresQ, hostCpuTotalQ, hostRamTotalQ, hostRamUsedQ, hostDiskTotalQ, hostDiskUsedQ, hostBootQ,
             depSpecQ, depAvailQ, stsSpecQ, stsAvailQ, depRestartsQ, podInfoQ, k8sCpuQ, k8sRamQ,
             gpuUtilQ, gpuVramUsedQ, gpuVramTotalQ, gpuTempQ, gpuPowerQ,
             etcdQ, certsQ, nodesQ,
-            clusterCpuCoresQ, clusterRamQ, livePodsQ,
+            livePodsQ,
             llamacppTokensQ,
-            contCpuQ, contRamQ);
+            contCpuQ, contRamQ, contStartQ);
 
         // All tasks are complete here, so these awaits return synchronously.
         var hosts = await hostsQ;
@@ -95,6 +95,7 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var hostRamUsed = await hostRamUsedQ;
         var hostDiskTotal = await hostDiskTotalQ;
         var hostDiskUsed = await hostDiskUsedQ;
+        var hostBoot = await hostBootQ;
         var depSpec = await depSpecQ;
         var depAvail = await depAvailQ;
         var stsSpec = await stsSpecQ;
@@ -111,17 +112,24 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var etcd = await etcdQ;
         var certs = await certsQ;
         var nodes = await nodesQ;
-        var clusterCpuCores = await clusterCpuCoresQ;
-        var clusterRam = await clusterRamQ;
         var livePods = await livePodsQ;
         var llamacppTokens = await llamacppTokensQ;
         var contCpu = await contCpuQ;
         var contRam = await contRamQ;
+        var contStart = await contStartQ;
 
         var now = DateTime.UtcNow;
-        var datapoints = new List<Datapoint>();
+        // Rows are stored per tick (fetched_at = the tick time); ReadSeries
+        // buckets them into 5-minute windows at read time.
 
-        // ---- hosts ----
+        // Previous stored state, for event computation (restarts, scales,
+        // recreates, host restarts). A zero window returns the latest row per
+        // name and no events.
+        var prev = _store.ReadLatest(TimeSpan.Zero);
+
+        var data = new TickData();
+
+        // ---- hosts + aggregate disk + host-restart events ----
         var hostNames = hosts
             .Where(r => r.Value == 1)
             .Select(r => r.Labels.GetValueOrDefault("instance"))
@@ -131,27 +139,49 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             .OrderBy(h => h, StringComparer.Ordinal)
             .ToList();
 
-        var hostEntities = new List<Host>();
         foreach (var host in hostNames)
         {
             var id = HostDisplayName(host);
-            hostEntities.Add(new Host { Id = id, Instance = host, UpdatedAt = now });
-
             var cpu = Val(hostCpu, r => r.Labels.GetValueOrDefault("instance") == host);
-            var ram = Val(hostRam, r => r.Labels.GetValueOrDefault("instance") == host);
             var cpuCores = Val(hostCpuCores, r => r.Labels.GetValueOrDefault("instance") == host);
             var cpuTotal = Val(hostCpuTotal, r => r.Labels.GetValueOrDefault("instance") == host);
             var ramTotal = Val(hostRamTotal, r => r.Labels.GetValueOrDefault("instance") == host);
             var ramUsed = Val(hostRamUsed, r => r.Labels.GetValueOrDefault("instance") == host);
+            var boot = Val(hostBoot, r => r.Labels.GetValueOrDefault("instance") == host);
 
-            if (cpu.HasValue) AddDp(datapoints, $"{id}:cpu", now, cpu.Value);
-            if (ram.HasValue) AddDp(datapoints, $"{id}:ram", now, ram.Value);
-            if (cpuCores.HasValue) AddDp(datapoints, $"system:cpuByHost:{id}", now, cpuCores.Value);
-            if (cpuTotal.HasValue) AddDp(datapoints, $"system:cpuTotalByHost:{id}", now, cpuTotal.Value);
-            if (ramUsed.HasValue) AddDp(datapoints, $"system:ramByHost:{id}", now, ramUsed.Value);
-            if (ramTotal.HasValue) AddDp(datapoints, $"system:ramTotalByHost:{id}", now, ramTotal.Value);
+            // Aggregate (root "/") disk for the hosts row.
+            var dRootTotal = Val(hostDiskTotal, r => r.Labels.GetValueOrDefault("instance") == host && r.Labels.GetValueOrDefault("mountpoint") == "/");
+            var dRootUsed = Val(hostDiskUsed, r => r.Labels.GetValueOrDefault("instance") == host && r.Labels.GetValueOrDefault("mountpoint") == "/");
 
-            // Per-disk datapoints
+            data.Hosts.Add(new HostRow
+            {
+                Name = id,
+                FetchedAt = now,
+                CpuUtilization = cpu,
+                CpuCores = cpuCores,
+                CpuTotalCores = cpuTotal,
+                RamTotalBytes = ramTotal,
+                RamUsedBytes = ramUsed,
+                DiskTotalBytes = dRootTotal,
+                DiskUsedBytes = dRootUsed,
+            });
+
+            // Host-restart detection: the boot time falls after the previous row's
+            // fetched_at (the machine came up since we last saw it) — the same rule
+            // as docker recreates. Boot time is read live from Prometheus and is
+            // never persisted.
+            if (boot is { } b && prev.Hosts.TryGetValue(id, out var pHost)
+                && pHost.FetchedAt > DateTime.MinValue && b > ToEpochSeconds(pHost.FetchedAt))
+            {
+                data.Events.Add(new EventRow { Name = id, OccurredAt = now, Type = "host-restart", Counter = 1 });
+            }
+        }
+
+        // ---- disks (one row per hostname:mountpath) ----
+        var diskSeen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var host in hostNames)
+        {
+            var id = HostDisplayName(host);
             var mountpoints = hostDisk
                 .Where(r => r.Labels.GetValueOrDefault("instance") == host)
                 .Select(r => r.Labels.GetValueOrDefault("mountpoint"))
@@ -163,20 +193,23 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
             foreach (var mp in mountpoints)
             {
-                var d = Val(hostDisk, r => r.Labels.GetValueOrDefault("instance") == host && r.Labels.GetValueOrDefault("mountpoint") == mp);
+                var key = $"{id}:{mp}";
+                if (!diskSeen.Add(key)) continue;
                 var dTotal = Val(hostDiskTotal, r => r.Labels.GetValueOrDefault("instance") == host && r.Labels.GetValueOrDefault("mountpoint") == mp);
                 var dUsed = Val(hostDiskUsed, r => r.Labels.GetValueOrDefault("instance") == host && r.Labels.GetValueOrDefault("mountpoint") == mp);
-                var b = mp == "/" ? "" : $":{mp}";
-                if (d.HasValue) AddDp(datapoints, $"{id}:disk{b}", now, d.Value);
-                if (dUsed.HasValue) AddDp(datapoints, $"{id}:diskUsed{b}", now, dUsed.Value);
-                if (dTotal.HasValue) AddDp(datapoints, $"{id}:diskTotal{b}", now, dTotal.Value);
+                data.Disks.Add(new DiskRow
+                {
+                    Name = key,
+                    FetchedAt = now,
+                    TotalBytes = dTotal,
+                    UsedBytes = dUsed,
+                });
             }
         }
 
         // ---- kubernetes workloads (deployments + statefulsets) ----
         // Pod → workload join from kube_pod_info: attributes restarts to the
-        // owning deployment/statefulset by workload kind instead of parsing
-        // pod names (which fails for statefulset pods like "open-webui-0").
+        // owning deployment/statefulset by workload kind.
         var podWorkload = new Dictionary<string, (string ns, string name, string kind)>();
         foreach (var r in podInfo)
         {
@@ -238,9 +271,9 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             a.ns != b.ns ? StringComparer.Ordinal.Compare(a.ns, b.ns)
             : StringComparer.Ordinal.Compare(a.name, b.name));
 
-        var k8sEntities = new List<KubernetesService>();
         foreach (var (ns, name, kind) in workloadKeys)
         {
+            var key = $"{ns}:{name}";
             var spec = kind == "Deployment"
                 ? depSpec.FirstOrDefault(r => r.Labels.GetValueOrDefault("namespace") == ns && r.Labels.GetValueOrDefault("deployment") == name)?.Value ?? 0
                 : stsSpec.FirstOrDefault(r => r.Labels.GetValueOrDefault("namespace") == ns && r.Labels.GetValueOrDefault("statefulset") == name)?.Value ?? 0;
@@ -251,63 +284,67 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             var cpu = k8sCpuByDep.GetValueOrDefault((ns, name));
             var ram = k8sRamByDep.GetValueOrDefault((ns, name));
 
-            // Grace-period state: carried forward from the previous DB row.
-            var prev = prevK8sMap.GetValueOrDefault((ns, name));
-            var replicasDown = avail < spec;
-            var newRestart = prev is not null && restarts > prev.Restarts;
-            DateTime? lastProblemAt;
-            if (replicasDown || newRestart)
-                lastProblemAt = now;
-            else
-                lastProblemAt = prev?.LastProblemAt;
-
-            k8sEntities.Add(new KubernetesService
+            data.K8sServices.Add(new K8sServiceRow
             {
-                Id = name,
-                Namespace = ns,
-                Spec = (int)spec,
-                Available = (int)avail,
-                Restarts = restarts,
-                Cpu = cpu,
-                Ram = ram,
-                LastProblemAt = lastProblemAt,
-                UpdatedAt = now,
+                Name = key,
+                FetchedAt = now,
+                ReplicasDesired = (int)spec,
+                ReplicasReady = (int)avail,
+                CpuUtilization = cpu,
+                RamUtilization = ram,
+                RestartsTotal = restarts,
             });
 
-            AddDp(datapoints, $"{name}:replicas", now, avail, spec);
-            AddDp(datapoints, $"{name}:cpu", now, cpu);
-            AddDp(datapoints, $"{name}:ram", now, ram);
-            AddDp(datapoints, $"{name}:restarts", now, restarts);
+            // k8s pod restart: cumulative restarts increased since the previous row.
+            // One event with counter = the delta, so SUM(counter) over restart
+            // events equals the cumulative restarts_total.
+            prev.K8sServices.TryGetValue(key, out var pK8s);
+            if (restarts > 0 && pK8s?.RestartsTotal is { } pRestarts && restarts > pRestarts)
+            {
+                data.Events.Add(new EventRow { Name = key, OccurredAt = now, Type = "restart", Counter = (int)(restarts - pRestarts) });
+            }
+
+            // k8s scale (bidirectional): current spec differs from the baseline
+            // (last scale event's counter, or the first-seen spec).
+            var baseline = _store.ReadLastScaleCounter(key);
+            if (baseline is null)
+            {
+                baseline = pK8s?.ReplicasDesired;
+            }
+            if (baseline is { } b && (int)spec != b)
+            {
+                data.Events.Add(new EventRow { Name = key, OccurredAt = now, Type = "scale", Counter = (int)spec });
+            }
         }
 
-        // ---- gpu ----
+        // ---- gpu (one row per hostname:gpu name) ----
+        // The AMD exporter exposes one GPU; key it by the instance (hostname).
         var gUtil = gpuUtil.FirstOrDefault()?.Value;
         var gUsed = gpuVramUsed.FirstOrDefault()?.Value;
         var gTotal = gpuVramTotal.FirstOrDefault()?.Value;
         var gTemp = gpuTemp.FirstOrDefault()?.Value;
         var gPower = gpuPower.FirstOrDefault()?.Value;
-
-        GpuService? gpuEntity = null;
         if (gUtil.HasValue || gUsed.HasValue || gTotal.HasValue || gTemp.HasValue || gPower.HasValue)
         {
-            gpuEntity = new GpuService
+            var gpuInst = gpuUtil.FirstOrDefault()?.Labels.GetValueOrDefault("instance")
+                ?? gpuVramUsed.FirstOrDefault()?.Labels.GetValueOrDefault("instance")
+                ?? gpuVramTotal.FirstOrDefault()?.Labels.GetValueOrDefault("instance")
+                ?? gpuTemp.FirstOrDefault()?.Labels.GetValueOrDefault("instance")
+                ?? gpuPower.FirstOrDefault()?.Labels.GetValueOrDefault("instance")
+                ?? "unknown";
+            data.Gpus.Add(new GpuRow
             {
-                Id = "gpu",
-                Util = gUtil,
-                VramUsed = gUsed,
-                VramTotal = gTotal,
-                Temp = gTemp,
-                Power = gPower,
-                UpdatedAt = now,
-            };
-            if (gUtil.HasValue) AddDp(datapoints, "gpu:util", now, gUtil.Value);
-            double? gVramPct = gUsed.HasValue && gTotal.HasValue && gTotal.Value > 0 ? gUsed.Value / gTotal.Value * 100 : null;
-            if (gVramPct.HasValue) AddDp(datapoints, "gpu:vram", now, gVramPct.Value);
-            if (gTemp.HasValue) AddDp(datapoints, "gpu:temp", now, gTemp.Value);
-            if (gPower.HasValue) AddDp(datapoints, "gpu:power", now, gPower.Value);
+                Name = $"{HostDisplayName(gpuInst)}:gpu",
+                FetchedAt = now,
+                Utilization = gUtil,
+                VramTotalBytes = gTotal,
+                VramUsedBytes = gUsed,
+                Temperature = gTemp,
+                PowerWatts = gPower,
+            });
         }
 
-        // ---- k3s ----
+        // ---- k3s (one row per fetch, not keyed) ----
         var etcdV = Val(etcd, _ => true);
         double? certDays = certs.Count > 0 ? certs.Min(r => r.Value) / 86400.0 : null;
         var nodesReady = nodes.Where(r => r.Labels.GetValueOrDefault("status") == "true" && r.Value == 1)
@@ -317,26 +354,20 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             .Select(r => r.Labels.GetValueOrDefault("node")).Distinct().Count();
         var livePodsVal = Val(livePods, _ => true);
 
-        K3sService? k3sEntity = null;
         if (nodes.Count > 0)
         {
-            k3sEntity = new K3sService
+            data.K3s = new K3sRow
             {
-                Id = "k3s",
-                NodesReady = nodesReady,
-                NodesTotal = nodesTotal,
-                Pods = livePodsVal,
-                EtcdSnapshot = etcdV,
+                FetchedAt = now,
+                NodeCount = nodesTotal,
+                ReadyNodeCount = nodesReady,
+                PodCount = livePodsVal is { } lp ? (int)lp : null,
+                EtcdSnapshotSeconds = etcdV,
                 CertDays = certDays,
-                UpdatedAt = now,
             };
-            AddDp(datapoints, "k3s:nodes", now, nodesReady);
-            if (livePodsVal.HasValue) AddDp(datapoints, "k3s:pods", now, livePodsVal.Value);
-            if (etcdV.HasValue) AddDp(datapoints, "k3s:etcdSnapshot", now, etcdV.Value);
-            if (certDays.HasValue) AddDp(datapoints, "k3s:certDays", now, certDays.Value);
         }
 
-        // ---- docker containers (cAdvisor) ----
+        // ---- docker containers (one row per hostname:service name) ----
         var contPairs = new List<(string instance, string name)>();
         var seenPairs = new HashSet<(string, string)>();
         foreach (var r in contCpu)
@@ -353,478 +384,95 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             if (!string.IsNullOrEmpty(inst) && !string.IsNullOrEmpty(n) && seenPairs.Add((inst!, n!)))
                 contPairs.Add((inst!, n!));
         }
-
-        var nameCounts = new Dictionary<string, int>();
-        foreach (var (_, n) in contPairs)
-            nameCounts[n] = nameCounts.GetValueOrDefault(n) + 1;
+        // Union in the start-time series too, so a container that just restarted
+        // still gets a row (its cpu/ram rate may not have a sample this tick yet).
+        foreach (var r in contStart)
+        {
+            var inst = r.Labels.GetValueOrDefault("instance");
+            var n = r.Labels.GetValueOrDefault("name");
+            if (!string.IsNullOrEmpty(inst) && !string.IsNullOrEmpty(n) && seenPairs.Add((inst!, n!)))
+                contPairs.Add((inst!, n!));
+        }
 
         var sortedPairs = contPairs
             .OrderBy(p => p.name, StringComparer.Ordinal)
             .ThenBy(p => p.instance, StringComparer.Ordinal)
             .ToList();
 
-        var dockerEntities = new List<DockerService>();
         foreach (var (inst, n) in sortedPairs)
         {
-            var id = nameCounts[n] > 1 ? $"{inst}+{n}" : n;
+            // Key uses the RAW cAdvisor instance, not the display name — the
+            // resolver's DockerKey builds "instance:name" from the id.
+            var key = $"{inst}:{n}";
             var cpu = Val(contCpu, r => r.Labels.GetValueOrDefault("name") == n && r.Labels.GetValueOrDefault("instance") == inst);
             var ram = Val(contRam, r => r.Labels.GetValueOrDefault("name") == n && r.Labels.GetValueOrDefault("instance") == inst);
-            var ramSample = contRam.FirstOrDefault(r => r.Labels.GetValueOrDefault("name") == n && r.Labels.GetValueOrDefault("instance") == inst);
-            var project = ramSample?.Labels.GetValueOrDefault("container_label_com_docker_compose_project");
+            var startTime = Val(contStart, r => r.Labels.GetValueOrDefault("name") == n && r.Labels.GetValueOrDefault("instance") == inst);
 
-            dockerEntities.Add(new DockerService
+            data.DockerServices.Add(new DockerServiceRow
             {
-                Id = id,
-                Instance = inst,
-                Name = n,
-                Project = project,
-                Cpu = cpu,
-                Ram = ram,
-                UpdatedAt = now,
+                Name = key,
+                FetchedAt = now,
+                CpuUtilization = cpu,
+                RamUtilization = ram,
             });
 
-            if (cpu.HasValue) AddDp(datapoints, $"{id}:cpu", now, cpu.Value);
-            if (ram.HasValue) AddDp(datapoints, $"{id}:ram", now, ram.Value);
+            // docker recreate: the container start time falls between the previous
+            // row's fetched_at and now (the container came up since we last saw it).
+            if (startTime is { } st && prev.DockerServices.TryGetValue(key, out var pDocker)
+                && pDocker.FetchedAt > DateTime.MinValue && st > ToEpochSeconds(pDocker.FetchedAt))
+            {
+                data.Events.Add(new EventRow { Name = key, OccurredAt = now, Type = "recreate", Counter = 1 });
+            }
         }
 
-        // ---- system aggregates ----
-        var hostCpuVals = hostCpu.Where(r => r.Labels.ContainsKey("instance")).Select(r => r.Value).ToList();
-        double? avgHostCpu = hostCpuVals.Count > 0 ? hostCpuVals.Average() : null;
-        var clusterCpuCoresVal = Val(clusterCpuCores, _ => true);
-        var clusterRamVal = Val(clusterRam, _ => true);
-
-        if (avgHostCpu.HasValue) AddDp(datapoints, "system:cpu", now, avgHostCpu.Value);
-        if (clusterCpuCoresVal.HasValue) AddDp(datapoints, "system:cpuCores", now, clusterCpuCoresVal.Value);
-        if (clusterRamVal.HasValue) AddDp(datapoints, "system:ram", now, clusterRamVal.Value / 1073741824.0);
-        if (gUtil.HasValue) AddDp(datapoints, "system:gpuUtil", now, gUtil.Value);
-
-        // ---- llamacppTokens: restart-safe cumulative total ----
+        // ---- tokens (restart-safe cumulative total, key "llamacpp") ----
+        // The Prometheus value is a counter that resets to ~0 when the llamacpp
+        // process restarts. We accumulate it into a lifetime total by adding the
+        // per-tick delta; on a detected reset (reported dropped below the previous
+        // reported value) we add the new counter value in full instead.
         var llamacppTokensVal = Val(llamacppTokens, _ => true);
-        var (tokenTotal, tokenDetail) = UpdateTokenTotal(llamacppTokensVal, now);
-        if (tokenTotal.HasValue) AddDp(datapoints, "system:llamacppTokens", now, tokenTotal.Value, detail: tokenDetail);
+        if (llamacppTokensVal.HasValue)
+        {
+            var prevRow = prev.Tokens.TryGetValue("llamacpp", out var pTok) ? pTok : null;
+            var reported = llamacppTokensVal.Value;
+            double totalNow;
+            if (prevRow is null || prevRow.TotalTokens is null)
+            {
+                totalNow = reported;
+            }
+            else
+            {
+                var prevReported = prevRow.ReportedTokens ?? 0;
+                var delta = reported >= prevReported ? reported - prevReported : reported; // reset → add full value
+                totalNow = prevRow.TotalTokens.Value + delta;
+            }
+            data.Tokens.Add(new TokenRow
+            {
+                Name = "llamacpp",
+                FetchedAt = now,
+                TotalTokens = totalNow,
+                ReportedTokens = reported,
+            });
+        }
 
-        // ---- persist ----
-        _store.WriteEntities(hostEntities, k8sEntities, dockerEntities, gpuEntity, k3sEntity);
-        _store.WriteDatapoints(datapoints);
+        // System aggregates are not persisted: the reader derives them from the
+        // per-host rows (system:cpu / cpuCores / ram).
 
-        // Write history points (5-minute bucketing) so charts accumulate over time.
-        // The timestamp must be the exact window start (seconds and ticks zeroed):
-        // ticks within the same 5-minute window then overwrite the same row via
-        // INSERT OR REPLACE instead of appending a new one per tick.
-        var bucketTs = now
-            .AddMinutes(-now.Minute % 5)
-            .AddSeconds(-now.Second)
-            .AddTicks(-now.Ticks % TimeSpan.TicksPerSecond);
-        _store.WriteMetricsBatch(datapoints
-            .Where(dp => double.IsFinite(dp.Value))
-            .Select(dp => (dp.Series, new MetricPoint { Timestamp = bucketTs, Value = dp.Value })));
+        _store.WriteTick(data);
     }
-
-    // ------------------------------------------------------------------
-    // llamacpp cumulative total (data processing, not display)
-    // ------------------------------------------------------------------
-
-    /// <summary>
-    /// Computes the restart-safe cumulative llamacpp token total.
-    /// Returns (total, detail) where detail is the session counter string.
-    /// </summary>
-    private (double? total, string? detail) UpdateTokenTotal(double? rawSessionVal, DateTime now)
-    {
-        const string rawKey = "llamacpp:tokens:last";
-        const string totalKey = "llamacpp:tokens:total";
-
-        if (rawSessionVal is not { } cNow)
-        {
-            // llamacpp not reporting this tick. Keep the last cumulative total (frozen).
-            var frozen = _store.ReadCounter(totalKey);
-            return (frozen, null);
-        }
-
-        var cLast = _store.ReadCounter(rawKey);
-        var tLast = _store.ReadCounter(totalKey);
-
-        double tNow;
-        if (cLast is null || tLast is null)
-        {
-            tNow = cNow;
-        }
-        else if (cNow >= cLast.Value)
-        {
-            tNow = tLast.Value + (cNow - cLast.Value);
-        }
-        else
-        {
-            tNow = tLast.Value + cNow;
-        }
-
-        _store.WriteCounter(rawKey, cNow, now);
-        _store.WriteCounter(totalKey, tNow, now);
-
-        return (tNow, $"session counter: {cNow:0}");
-    }
-
-    // ------------------------------------------------------------------
-    // Backfill (seed charts from Prometheus on first run)
-    // ------------------------------------------------------------------
-
-    public IReadOnlyList<string> SeriesKeys
-    {
-        get
-        {
-            var keys = new List<string>();
-            foreach (var h in DefaultHosts())
-            {
-                keys.Add($"{h}:cpu"); keys.Add($"{h}:ram"); keys.Add($"{h}:disk");
-            }
-            keys.Add("gpu:util"); keys.Add("gpu:vram"); keys.Add("gpu:temp"); keys.Add("gpu:power");
-            keys.Add("k3s:etcdSnapshot"); keys.Add("k3s:certDays"); keys.Add("k3s:pods"); keys.Add("k3s:nodes");
-            keys.Add("system:cpu"); keys.Add("system:gpuUtil");
-            keys.Add("system:cpuCores"); keys.Add("system:ram");
-            foreach (var h in DefaultHosts())
-            {
-                keys.Add($"system:ramByHost:{h}");
-                keys.Add($"system:cpuByHost:{h}");
-                keys.Add($"system:ramTotalByHost:{h}");
-                keys.Add($"system:cpuTotalByHost:{h}");
-            }
-
-            try
-            {
-                foreach (var r in QueryAsync("kube_deployment_spec_replicas", CancellationToken.None).GetAwaiter().GetResult())
-                {
-                    var dep = r.Labels.GetValueOrDefault("deployment");
-                    if (!string.IsNullOrEmpty(dep))
-                    {
-                        keys.Add($"{dep}:replicas");
-                        keys.Add($"{dep}:cpu");
-                        keys.Add($"{dep}:ram");
-                        keys.Add($"{dep}:restarts");
-                    }
-                }
-            }
-            catch { }
-
-            try
-            {
-                foreach (var r in QueryAsync("kube_statefulset_replicas", CancellationToken.None).GetAwaiter().GetResult())
-                {
-                    var sts = r.Labels.GetValueOrDefault("statefulset");
-                    if (!string.IsNullOrEmpty(sts))
-                    {
-                        keys.Add($"{sts}:replicas");
-                        keys.Add($"{sts}:cpu");
-                        keys.Add($"{sts}:ram");
-                        keys.Add($"{sts}:restarts");
-                    }
-                }
-            }
-            catch { }
-
-            try
-            {
-                foreach (var (id, _, _) in ContainerIds())
-                {
-                    keys.Add($"{id}:cpu");
-                    keys.Add($"{id}:ram");
-                }
-            }
-            catch { }
-
-            try
-            {
-                foreach (var (host, mp) in HostDiskMounts())
-                {
-                    var b = mp == "/" ? "" : $":{mp}";
-                    keys.Add($"{host}:diskUsed{b}");
-                    keys.Add($"{host}:diskTotal{b}");
-                    if (mp != "/") keys.Add($"{host}:disk{b}");
-                }
-            }
-            catch { }
-            return keys;
-        }
-    }
-
-    public IReadOnlyList<string> SystemSeriesKeys => Array.Empty<string>();
-
-    public IReadOnlyList<MetricPoint> Backfill(string series, DateTime since, DateTime until, TimeSpan step)
-    {
-        var (promql, transform) = ResolveSeries(series);
-        if (promql is null) return Array.Empty<MetricPoint>();
-        return QueryRange(promql, since, until, step)
-            .Where(p => double.IsFinite(p.Value))
-            .Select(p => new MetricPoint
-            {
-                Timestamp = p.Timestamp,
-                Value = transform(p.Value),
-            })
-            .Where(p => double.IsFinite(p.Value))
-            .ToList();
-    }
-
-    public IReadOnlyList<MetricPoint> SystemSeries(string key, DateTime since, DateTime until, TimeSpan step)
-        => Backfill(key, since, until, step);
 
     // ------------------------------------------------------------------
     // Internals
     // ------------------------------------------------------------------
 
-    private static void AddDp(List<Datapoint> list, string series, DateTime ts, double value, double? value2 = null, string? detail = null)
-    {
-        list.Add(new Datapoint
-        {
-            Series = series,
-            Ts = ts,
-            Value = value,
-            Value2 = value2,
-        });
-    }
-
-    private static string[] DefaultHosts() =>
-        new[] { "ainz", "aura", "mare", "fith" };
+    private const string DiskFlt =
+        "fstype!~\"tmpfs|overlay|squashfs\", mountpoint!~\"^/var/lib/kubelet/.*\", mountpoint!=\"/boot/efi\", mountpoint!=\"/tank\"";
 
     private static string HostDisplayName(string host) =>
         host.StartsWith("ableytner-", StringComparison.Ordinal) ? host["ableytner-".Length..] : host;
 
-    private (string? Promql, Func<double, double> Transform) ResolveSeries(string series)
-    {
-        var idx = series.IndexOf(':');
-        if (idx < 0) return (null, v => v);
-        var id = series[..idx];
-        var metric = series[(idx + 1)..];
-
-        if (id == "system")
-        {
-            if (metric.StartsWith("ramByHost:", StringComparison.Ordinal))
-                return (HostRamUsed(metric["ramByHost:".Length..]), v => v);
-            if (metric.StartsWith("cpuByHost:", StringComparison.Ordinal))
-                return (HostCpuCores(metric["cpuByHost:".Length..]), v => v);
-            if (metric.StartsWith("cpuTotalByHost:", StringComparison.Ordinal))
-                return (HostCpuTotal(metric["cpuTotalByHost:".Length..]), v => v);
-            if (metric.StartsWith("ramTotalByHost:", StringComparison.Ordinal))
-                return (HostRamTotal(metric["ramTotalByHost:".Length..]), v => v);
-            switch (metric)
-            {
-                case "cpu": return (HostCpuAll(), Clamp0100);
-                case "cpuCores": return (ClusterCpuCores(), v => v);
-                case "ram": return (ClusterRam(), v => v / 1073741824.0);
-                case "gpuUtil": return ("amd_gpu_gfx_activity", Clamp0100);
-            }
-        }
-
-        if (id == "gpu")
-        {
-            switch (metric)
-            {
-                case "util": return ("amd_gpu_gfx_activity", Clamp0100);
-                case "vram": return (GpuVramPct(), Clamp0100);
-                case "temp": return ("amd_gpu_junction_temperature", v => v);
-                case "power": return ("amd_gpu_average_package_power", v => v);
-            }
-        }
-
-        if (id == "k3s")
-        {
-            switch (metric)
-            {
-                case "etcdSnapshot": return (EtcdSnapshot(), v => v);
-                case "certDays": return ("min(k3s_certificate_expiration_seconds)", v => v / 86400.0);
-                case "pods": return ("count(kube_pod_info)", v => v);
-                case "nodes": return ("count(kube_node_status_condition{condition=\"Ready\", status=\"true\"} == 1)", v => v);
-            }
-        }
-
-        if (DefaultHosts().Contains(id))
-        {
-            switch (metric)
-            {
-                case "cpu": return (HostCpu(id), Clamp0100);
-                case "ram": return (HostRam(id), Clamp0100);
-                case "disk": return (HostDisk(id), Clamp0100);
-            }
-            if (metric.StartsWith("disk:", StringComparison.Ordinal))
-                return (HostDisk(id, metric["disk:".Length..]), Clamp0100);
-            if (metric.StartsWith("diskUsed", StringComparison.Ordinal) || metric.StartsWith("diskTotal", StringComparison.Ordinal))
-            {
-                var isUsed = metric.StartsWith("diskUsed", StringComparison.Ordinal);
-                var prefix = isUsed ? "diskUsed" : "diskTotal";
-                var mp = metric.Length == prefix.Length ? "/" : metric[(prefix.Length + 1)..];
-                return (isUsed ? HostDiskUsed(id, mp) : HostDiskTotal(id, mp), v => v);
-            }
-        }
-
-        if (metric is "replicas" or "restarts" or "cpu" or "ram")
-        {
-            var kind = K8sWorkloadKinds().GetValueOrDefault(id);
-            if (kind == "Deployment")
-            {
-                switch (metric)
-                {
-                    case "replicas": return ($"sum(kube_deployment_status_replicas_available{{deployment=\"{id}\"}})", v => v);
-                    case "restarts": return (K8sDepRestarts(id), v => v);
-                    case "cpu": return (K8sDepCpu(id), v => v);
-                    case "ram": return (K8sDepRam(id), v => v);
-                }
-            }
-            if (kind == "StatefulSet")
-            {
-                switch (metric)
-                {
-                    case "replicas": return ($"sum(kube_statefulset_status_replicas_ready{{statefulset=\"{id}\"}})", v => v);
-                    case "restarts": return (K8sStsRestarts(id), v => v);
-                    case "cpu": return (K8sStsCpu(id), v => v);
-                    case "ram": return (K8sStsRam(id), v => v);
-                }
-            }
-        }
-
-        switch (metric)
-        {
-            case "cpu": return ($"sum by (instance, name) (rate(container_cpu_usage_seconds_total{{{ContSelector(id)}}}[5m]))", v => v);
-            case "ram": return ($"container_memory_working_set_bytes{{{ContSelector(id)}}}", v => v);
-        }
-
-        return (null, v => v);
-    }
-
-    private Dictionary<string, string>? _k8sWorkloadKinds;
-    private Dictionary<string, string> K8sWorkloadKinds()
-    {
-        if (_k8sWorkloadKinds is not null) return _k8sWorkloadKinds;
-        var map = new Dictionary<string, string>(StringComparer.Ordinal);
-        try
-        {
-            foreach (var r in QueryAsync("kube_deployment_spec_replicas", CancellationToken.None).GetAwaiter().GetResult())
-            {
-                var dep = r.Labels.GetValueOrDefault("deployment");
-                if (!string.IsNullOrEmpty(dep)) map.TryAdd(dep!, "Deployment");
-            }
-            foreach (var r in QueryAsync("kube_statefulset_replicas", CancellationToken.None).GetAwaiter().GetResult())
-            {
-                var sts = r.Labels.GetValueOrDefault("statefulset");
-                if (!string.IsNullOrEmpty(sts)) map.TryAdd(sts!, "StatefulSet");
-            }
-        }
-        catch { }
-        _k8sWorkloadKinds = map;
-        return map;
-    }
-
-    private static string K8sDepCpu(string dep) =>
-        $"sum(({K8sCpuByWorkload()} and on(created_by_name) (kube_pod_info{{created_by_name=~\"{dep}-[0-9a-f]{{6,}}\"}})))";
-
-    private static string K8sDepRam(string dep) =>
-        $"sum(({K8sRamByWorkload()} and on(created_by_name) (kube_pod_info{{created_by_name=~\"{dep}-[0-9a-f]{{6,}}\"}})))";
-
-    // The restarts counter is per (pod, container) and carries no workload
-    // label, so it is joined to kube_pod_info on (namespace, pod). The join
-    // uses multiplication rather than "and": set operations only allow
-    // one-to-one matching (no group_left), while * permits many-to-one.
-    // kube_pod_info values are 1, so the product filters without scaling.
-    private static string K8sDepRestarts(string dep) =>
-        $"sum(kube_pod_container_status_restarts_total * on(namespace, pod) group_left() (kube_pod_info{{created_by_kind=\"ReplicaSet\", created_by_name=~\"^{dep}-[0-9a-f]{{6,}}$\"}}))";
-
-    private static string K8sStsRestarts(string sts) =>
-        $"sum(kube_pod_container_status_restarts_total * on(namespace, pod) group_left() (kube_pod_info{{created_by_kind=\"StatefulSet\", created_by_name=\"{sts}\"}}))";
-
-    private static string K8sStsCpu(string sts) =>
-        $"sum(({K8sCpuByWorkload()} and on(created_by_name) (kube_pod_info{{created_by_name=\"{sts}\"}})))";
-
-    private static string K8sStsRam(string sts) =>
-        $"sum(({K8sRamByWorkload()} and on(created_by_name) (kube_pod_info{{created_by_name=\"{sts}\"}})))";
-
-    private static string ContSelector(string id)
-    {
-        var plus = id.IndexOf('+');
-        if (plus < 0)
-            return $"job=~\"cadvisor-docker(-fith)?\", name=\"{id}\"";
-        var inst = id[..plus];
-        var name = id[(plus + 1)..];
-        return $"job=~\"cadvisor-docker(-fith)?\", instance=\"{inst}\", name=\"{name}\"";
-    }
-
-    private List<(string id, string instance, string name)> ContainerIds()
-    {
-        var pairs = new List<(string instance, string name)>();
-        var seen = new HashSet<(string, string)>();
-        var q = "count by (instance, name) (container_memory_working_set_bytes{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"})";
-        foreach (var r in QueryAsync(q, CancellationToken.None).GetAwaiter().GetResult())
-        {
-            var inst = r.Labels.GetValueOrDefault("instance");
-            var n = r.Labels.GetValueOrDefault("name");
-            if (!string.IsNullOrEmpty(inst) && !string.IsNullOrEmpty(n) && seen.Add((inst!, n!)))
-                pairs.Add((inst!, n!));
-        }
-        var counts = new Dictionary<string, int>();
-        foreach (var (_, n) in pairs) counts[n] = counts.GetValueOrDefault(n) + 1;
-        return pairs
-            .Select(p => (id: counts[p.name] > 1 ? $"{p.instance}+{p.name}" : p.name, p.instance, p.name))
-            .ToList();
-    }
-
-    private List<(string host, string mp)> HostDiskMounts()
-    {
-        var pairs = new List<(string, string)>();
-        var seen = new HashSet<(string, string)>();
-        foreach (var r in QueryAsync($"node_filesystem_size_bytes{{{DiskFlt}}}", CancellationToken.None).GetAwaiter().GetResult())
-        {
-            var inst = r.Labels.GetValueOrDefault("instance");
-            var mp = r.Labels.GetValueOrDefault("mountpoint");
-            if (string.IsNullOrEmpty(inst) || string.IsNullOrEmpty(mp)) continue;
-            var host = HostDisplayName(inst!);
-            if (!DefaultHosts().Contains(host)) continue;
-            if (seen.Add((host, mp!))) pairs.Add((host, mp!));
-        }
-        return pairs;
-    }
-
-    private const string DiskFlt =
-        "fstype!~\"tmpfs|overlay|squashfs\", mountpoint!~\"^/var/lib/kubelet/.*\", mountpoint!=\"/boot/efi\", mountpoint!=\"/tank\"";
-
-    private static string HostInstance(string host) => $"(.+-)?{host}";
-
-    private static string HostCpu(string host) =>
-        $"100 - avg(rate(node_cpu_seconds_total{{mode=\"idle\",instance=~\"{HostInstance(host)}\"}}[5m])) by (instance) * 100";
-    private static string HostCpuAll() =>
-        "avg(100 - avg(rate(node_cpu_seconds_total{mode=\"idle\"}[5m])) by (instance) * 100)";
-    private static string ClusterCpuCores() =>
-        "sum(rate(node_cpu_seconds_total{job=~\"node-exporter.*\", mode!=\"idle\"}[5m]))";
-    private static string ClusterRam() =>
-        "sum(node_memory_MemTotal_bytes{job=~\"node-exporter.*\"}) - sum(node_memory_MemAvailable_bytes{job=~\"node-exporter.*\"})";
-    private static string HostRam(string host) =>
-        $"(1 - node_memory_MemAvailable_bytes{{instance=~\"{HostInstance(host)}\"}} / node_memory_MemTotal_bytes{{instance=~\"{HostInstance(host)}\"}}) * 100";
-    private static string HostDisk(string host) =>
-        $"(1 - node_filesystem_avail_bytes{{instance=~\"{HostInstance(host)}\",mountpoint=\"/\"}} / node_filesystem_size_bytes{{instance=~\"{HostInstance(host)}\",mountpoint=\"/\"}}) * 100";
-    private static string MpEsc(string mp) => mp.Replace("\\", "\\\\").Replace("\"", "\\\"");
-    private static string HostDisk(string host, string mountpoint)
-    {
-        var mp = MpEsc(mountpoint);
-        return $"(1 - node_filesystem_avail_bytes{{instance=~\"{HostInstance(host)}\",mountpoint=\"{mp}\"}} / node_filesystem_size_bytes{{instance=~\"{HostInstance(host)}\",mountpoint=\"{mp}\"}}) * 100";
-    }
-    private static string HostDiskUsed(string host, string mountpoint)
-    {
-        var mp = MpEsc(mountpoint);
-        return $"node_filesystem_size_bytes{{instance=~\"{HostInstance(host)}\",mountpoint=\"{mp}\"}} - node_filesystem_avail_bytes{{instance=~\"{HostInstance(host)}\",mountpoint=\"{mp}\"}}";
-    }
-    private static string HostDiskTotal(string host, string mountpoint)
-    {
-        var mp = MpEsc(mountpoint);
-        return $"node_filesystem_size_bytes{{instance=~\"{HostInstance(host)}\",mountpoint=\"{mp}\"}}";
-    }
-    private static string HostRamUsed(string host) =>
-        $"node_memory_MemTotal_bytes{{instance=~\"{HostInstance(host)}\"}} - node_memory_MemAvailable_bytes{{instance=~\"{HostInstance(host)}\"}}";
-    private static string HostRamTotal(string host) =>
-        $"node_memory_MemTotal_bytes{{instance=~\"{HostInstance(host)}\"}}";
-    private static string HostCpuCores(string host) =>
-        $"sum(rate(node_cpu_seconds_total{{mode!=\"idle\",instance=~\"{HostInstance(host)}\"}}[5m]))";
-    private static string HostCpuTotal(string host) =>
-        $"count(node_cpu_seconds_total{{mode=\"idle\",instance=~\"{HostInstance(host)}\"}})";
-    private static string GpuVramPct() =>
-        "amd_gpu_used_vram / amd_gpu_total_vram * 100";
-    private static string EtcdSnapshot() =>
-        "sum(increase(k3s_etcd_snapshot_reconcile_duration_seconds_sum[24h])) / sum(increase(k3s_etcd_snapshot_reconcile_duration_seconds_count[24h]))";
-
-    private static double Clamp0100(double v) => Math.Clamp(v, 0, 100);
+    private static double ToEpochSeconds(DateTime t) =>
+        (t - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
 
     private static string? DeploymentFromPod(string pod)
     {
@@ -899,23 +547,6 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         return ParseVector(body);
     }
 
-    private List<Sample> QueryRange(string promql, DateTime since, DateTime until, TimeSpan step)
-    {
-        var stepSec = Math.Max(15, (int)step.TotalSeconds);
-        var url = $"{_baseUrl}/api/v1/query_range"
-            + $"?query={Uri.EscapeDataString(promql)}"
-            + $"&start={since.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture)}"
-            + $"&end={until.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture)}"
-            + $"&step={stepSec}s";
-        var resp = _http.GetAsync(url).GetAwaiter().GetResult();
-        if (!resp.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException($"prometheus range query failed: {(int)resp.StatusCode}");
-        }
-        var body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-        return ParseMatrix(body);
-    }
-
     private static List<Sample> ParseVector(string body)
     {
         using var doc = JsonDocument.Parse(body);
@@ -939,33 +570,6 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                 Labels = labels,
                 Value = double.Parse(value[1].GetString() ?? "0", CultureInfo.InvariantCulture),
             });
-        }
-        return list;
-    }
-
-    private static List<Sample> ParseMatrix(string body)
-    {
-        using var doc = JsonDocument.Parse(body);
-        var root = doc.RootElement;
-        if (root.GetProperty("status").GetString() != "success")
-        {
-            throw new InvalidOperationException("prometheus returned an error status");
-        }
-        var result = root.GetProperty("data").GetProperty("result");
-        var list = new List<Sample>();
-        foreach (var el in result.EnumerateArray())
-        {
-            var values = el.GetProperty("values");
-            for (var i = 0; i < values.GetArrayLength(); i++)
-            {
-                var ts = values[i][0].GetDouble();
-                var v = double.Parse(values[i][1].GetString() ?? "0", CultureInfo.InvariantCulture);
-                list.Add(new Sample
-                {
-                    Timestamp = DateTimeOffset.FromUnixTimeSeconds((long)ts).UtcDateTime,
-                    Value = v,
-                });
-            }
         }
         return list;
     }

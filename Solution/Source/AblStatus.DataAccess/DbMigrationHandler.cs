@@ -4,10 +4,7 @@ using Microsoft.Data.Sqlite;
 
 namespace AblStatus.DataAccess;
 
-/// <summary>
-/// Applies embedded SQL migrations to the SQLite database, mirroring ablapi's
-/// DbUp-based DbMigrationHandler.
-/// </summary>
+/// <summary>Applies embedded SQL migrations to the SQLite database.</summary>
 public class DbMigrationHandler(string connectionString)
 {
     private readonly string _connectionString = connectionString;

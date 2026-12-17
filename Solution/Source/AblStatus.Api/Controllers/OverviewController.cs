@@ -106,11 +106,11 @@ public class OverviewController(SnapshotReader reader, Store store, CollectorSta
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Where(n => n.Length > 0)
             .ToList();
-        var result = names
-            .Select(n => new Series
+        var result = _store.ReadSeries(names, sinceTime.Value)
+            .Select(s => new Series
             {
-                Name = n,
-                Points = Downsample(_store.ReadMetrics(n, sinceTime.Value), stepSpan),
+                Name = s.Name,
+                Points = Downsample(s.Points, stepSpan),
             })
             .ToList();
         return Ok(new { series = result });

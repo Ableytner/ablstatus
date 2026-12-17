@@ -14,10 +14,9 @@
   const STATUS_WORD = { up: "Operational", degraded: "Degraded", down: "Down", unknown: "Unknown" };
   const PALETTE = ["#2f6fed", "#12c784", "#f5a623", "#e05297", "#8b5cf6", "#06b6d4", "#ef4444", "#84cc16", "#f97316", "#0ea5e9"];
 
-  // Value formatters for the cluster charts. CPU is a percentage; per-service
-  // CPU is in cores. RAM: the cluster series is stored in GiB (FMT.gib), the
-  // per-service / per-host overlays in bytes, converted here (FMT.gibB). Each
-  // entry has `fmt` (tooltip / legend, with unit) and `axis` (compact label).
+  // Value formatters for the cluster charts: `fmt` (tooltip/legend, with unit)
+  // and `axis` (compact label). RAM: the cluster series is stored in GiB
+  // (FMT.gib); per-service / per-host overlays are bytes, converted here (FMT.gibB).
   const GiB = 2 ** 30;
   const FMT = {
     pct:   { fmt: (v) => v.toFixed(1) + "%",            axis: (v) => AblCharts.fmtAxis(v) },
@@ -68,9 +67,7 @@
     try {
       const res = await fetch(API + "/notice");
       const n = await res.json();
-      // The API returns a JSON null body when no banner is set, or the notice
-      // object (message always non-empty) when one is — there is no "active"
-      // field, so the object's presence is the signal.
+      // JSON null body = no banner; otherwise the notice object is present.
       if (n && n.message) {
         box.innerHTML = `<div class="notice" data-status="${n.status}">
             <span class="notice-dot"></span>
@@ -84,9 +81,8 @@
   }
 
   // ---------- data-source banner ----------
-  // Shown when the collector can no longer reach its data source (e.g.
-  // Prometheus is down): the page keeps showing the last good snapshot, but
-  // the banner makes clear it is cached and no longer being updated.
+  // Shown when the collector can no longer reach its data source: the page
+  // keeps showing the last good (cached) snapshot.
   function renderSource(src) {
     const box = document.getElementById("source-banner");
     if (box && src && src.stale) {
@@ -144,10 +140,9 @@
   }
 
   // ---------- groups ----------
-  // Groups whose overview table shows only a fixed set of columns. The hosts
-  // group carries per-disk metrics ("disk:<mountpoint>") that differ per host;
-  // the generic union would bloat the table with mostly empty columns. The
-  // full disk list lives on each host's detail page.
+  // Groups whose overview table shows only a fixed set of columns. Hosts carry
+  // per-disk metrics that differ per host; the generic union would bloat the
+  // table. The full disk list lives on each host's detail page.
   const GROUP_COLUMNS = { hosts: ["cpu", "ram", "disk"] };
 
   function groupColumns(g) {
@@ -187,10 +182,9 @@
     });
   }
 
-  // Advance the 3-state sort cycle for a column: default → first → second →
-  // default. CPU/RAM/replicas/restarts start descending (highest first), since
-  // the top consumers / most-replicated / most-churned workloads are what you
-  // usually want to see; other columns start ascending.
+  // 3-state sort cycle: default → first → second → default.
+  // CPU/RAM/replicas/restarts start descending (top consumers first);
+  // other columns start ascending.
   function nextSort(st, col) {
     const descFirst = col === "cpu" || col === "ram" || col === "replicas" || col === "restarts";
     if (!st || st.col !== col) return { col, dir: descFirst ? -1 : 1 };
@@ -314,12 +308,9 @@
     }
   }
 
-  // The per-service charts overlay top consumers, which are mostly containers.
-  // Several containers share a name across hosts (e.g. "cadvisor" on both
-  // ainz and fith), so the bare name is ambiguous there. The collector puts
-  // the host in a container's description ("ainz · compose: tdarr"); prefix
-  // the name with it. Kubernetes deployments carry no host in the data, so
-  // they keep their bare name.
+  // Containers may share a bare name across hosts (the collector puts the host
+  // in the description, e.g. "ainz"); prefix it to disambiguate. Kubernetes
+  // deployments keep their bare name.
   function svcDisplayName(s) {
     if (s.group === "containers" && s.description) {
       const host = s.description.split("·")[0].trim();
@@ -374,12 +365,11 @@
   }
 
   /**
-   * Load a per-host overlay chart: one line per host, used for "Cluster CPU per
-   * host" (each host's cpu, %) and "Cluster memory per host" (each host's ram,
-   * %). `cfg.seriesFor(host)` returns the plotted series key (defaults to
-   * "<hostId>:<metricName>", the percentage). When `cfg.tipSeriesFor` is set,
-   * that per-host series (the real cores / GiB) is fetched too and shown in the
-   * hover tooltip instead of the percentage (formatted by `cfg.tipFmt`).
+   * Load a per-host overlay chart (one line per host, plotted as a percentage).
+   * `cfg.seriesFor(host)` returns the plotted series key (defaults to
+   * "<hostId>:<metricName>"). When `cfg.tipSeriesFor` is set, that per-host
+   * series (the real cores / GiB) is fetched too and shown in the hover
+   * tooltip instead of the percentage (formatted by `cfg.tipFmt`).
    */
   async function loadHostOverlay(cfg) {
     const box = document.getElementById(cfg.box);

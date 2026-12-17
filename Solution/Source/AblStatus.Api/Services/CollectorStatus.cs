@@ -1,11 +1,9 @@
 namespace AblStatus.Api.Services;
 
 /// <summary>
-/// Tracks the reachability / freshness of the data source (the collector). It is
-/// updated by <see cref="CollectorService"/> on every tick and read by the API so
-/// the UI can tell "live data" from "cached data that is no longer being updated"
-/// (e.g. when Prometheus is unreachable). On a failed tick the last good snapshot
-/// and persisted history are left untouched.
+/// Tracks the reachability / freshness of the data source. Updated by
+/// <see cref="CollectorService"/> on every tick; read by the API so the UI can
+/// distinguish live data from cached data.
 /// </summary>
 public sealed class CollectorStatus
 {
@@ -48,10 +46,8 @@ public sealed class CollectorStatus
 }
 
 /// <summary>
-/// JSON view of the data source's health, served by <c>GET /api/v1/source</c> and
-/// embedded in the overview. <see cref="Stale"/> is true when the last successful
-/// collection is older than the threshold, which is the signal the UI uses to show
-/// the "source unreachable — showing cached data" banner.
+/// JSON view of the data source's health. <see cref="Stale"/> is true when the
+/// last successful collection is older than the threshold.
 /// </summary>
 public sealed class SourceStatus
 {

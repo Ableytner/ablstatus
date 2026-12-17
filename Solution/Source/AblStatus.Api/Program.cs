@@ -85,11 +85,8 @@ public class Program
     }
 
     /// <summary>
-    /// Verifies that <paramref name="dir"/> exists and is writable by the current
-    /// process, throwing a descriptive exception otherwise. A real write probe is
-    /// used rather than a permission-bit check, because a read-only bind mount or a
-    /// directory owned by another UID can look writable in the metadata but still
-    /// reject writes.
+    /// Verifies that <paramref name="dir"/> exists and is writable, throwing a
+    /// descriptive exception otherwise.
     /// </summary>
     private static void EnsureDirectoryWritable(string dir)
     {

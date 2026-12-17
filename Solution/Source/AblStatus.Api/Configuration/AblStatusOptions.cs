@@ -17,14 +17,10 @@ public sealed class AblStatusOptions
     /// <summary>Collection interval, e.g. "30s".</summary>
     public string Interval { get; set; } = "30s";
 
-    /// <summary>History backfill span on first run, e.g. "24h".</summary>
-    public string Backfill { get; set; } = "24h";
-
     /// <summary>Retention for metric history, e.g. "7d".</summary>
     public string PruneAfter { get; set; } = "7d";
 
     public TimeSpan IntervalDuration => ParseDuration(Interval, TimeSpan.FromSeconds(30));
-    public TimeSpan BackfillDuration => ParseDuration(Backfill, TimeSpan.FromHours(24));
     public TimeSpan PruneAfterDuration => ParseDuration(PruneAfter, TimeSpan.FromDays(7));
 
     /// <summary>Binds options from configuration, applying ABLSTATUS_* env overrides.</summary>
@@ -35,7 +31,6 @@ public sealed class AblStatusOptions
 
         o.PrometheusUrl = Env("ABLSTATUS_PROMETHEUS_URL") ?? o.PrometheusUrl;
         o.Interval = Env("ABLSTATUS_INTERVAL") ?? o.Interval;
-        o.Backfill = Env("ABLSTATUS_BACKFILL") ?? o.Backfill;
         o.PruneAfter = Env("ABLSTATUS_PRUNE_AFTER") ?? o.PruneAfter;
 
         return o;

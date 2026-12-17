@@ -6,15 +6,13 @@ using AblStatus.DataAccess.Models;
 namespace AblStatus.Api.Services;
 
 /// <summary>
-/// Reads entities + datapoints from the <see cref="Store"/> and reconstructs
-/// the exact frontend <see cref="Snapshot"/> (display shaping: labels, formats,
-/// units, status, grouping, uptime). This is the only place that knows how the
-/// data looks on screen.
+/// Reads the latest bucketed rows + recent events from the <see cref="Store"/>
+/// and reconstructs the exact frontend <see cref="Snapshot"/> (display shaping:
+/// labels, formats, units, status, grouping, uptime). This is the only place
+/// that knows how the data looks on screen.
 /// </summary>
 public sealed class SnapshotReader(Store store)
 {
-    private static readonly TimeSpan DegradedGrace = TimeSpan.FromHours(1);
-
     /// <summary>
     /// Builds the current <see cref="Snapshot"/> from the database.
     /// Returns null when no entities have been persisted yet (first run, before
@@ -22,27 +20,29 @@ public sealed class SnapshotReader(Store store)
     /// </summary>
     public Snapshot? Read()
     {
-        var (hosts, k8s, docker, gpu, k3s) = store.ReadEntities();
-        if (hosts.Count == 0 && k8s.Count == 0 && docker.Count == 0 && gpu is null && k3s is null)
+        // All retained events (7-day window) so the restart/scale cells can show
+        // a cumulative SUM(counter); the 1h "grace" is filtered below.
+        var latest = store.ReadLatest(TimeSpan.FromDays(7));
+        if (latest.Hosts.Count == 0 && latest.K8sServices.Count == 0 && latest.DockerServices.Count == 0
+            && latest.Gpus.Count == 0 && latest.K3s is null)
             return null;
 
-        var datapoints = store.ReadDatapoints();
-        var dpMap = datapoints.ToDictionary(d => d.Series, StringComparer.Ordinal);
         var now = DateTime.UtcNow;
-
+        var graceCutoff = now - TimeSpan.FromHours(1);
+        // Only events within the last hour count toward the "degraded" grace.
+        var recentEvents = latest.Events.Where(e => e.OccurredAt >= graceCutoff).ToList();
         var services = new List<Service>();
         var hostActuals = new List<Metric>();
 
         // ---- hosts ----
-        foreach (var h in hosts)
+        foreach (var (id, h) in latest.Hosts)
         {
-            var id = h.Id;
-            double? cpu = DpVal(dpMap, $"{id}:cpu");
-            double? ram = DpVal(dpMap, $"{id}:ram");
-            double? cpuCores = DpVal(dpMap, $"system:cpuByHost:{id}");
-            double? cpuTotal = DpVal(dpMap, $"system:cpuTotalByHost:{id}");
-            double? ramUsed = DpVal(dpMap, $"system:ramByHost:{id}");
-            double? ramTotal = DpVal(dpMap, $"system:ramTotalByHost:{id}");
+            double? cpu = h.CpuUtilization;
+            double? ram = Pct(h.RamUsedBytes, h.RamTotalBytes);
+            double? cpuCores = h.CpuCores;
+            double? cpuTotal = h.CpuTotalCores;
+            double? ramUsed = h.RamUsedBytes;
+            double? ramTotal = h.RamTotalBytes;
 
             if (cpuCores.HasValue)
                 hostActuals.Add(Metric($"cpuByHost:{id}", "CPU cores", "cores", cpuCores, "cores", hidden: true));
@@ -53,30 +53,27 @@ public sealed class SnapshotReader(Store store)
             if (ramTotal.HasValue)
                 hostActuals.Add(Metric($"ramTotalByHost:{id}", "RAM total", "bytes", ramTotal, "bytes", hidden: true));
 
-            // Per-disk metrics: discover mountpoints from datapoints.
+            // Per-disk metrics from the disks table (keys are "{id}:{mountpoint}").
             var diskMetrics = new List<Metric>();
-            var diskSeries = datapoints
-                .Where(d => d.Series.StartsWith($"{id}:disk", StringComparison.Ordinal))
-                .Where(d => !d.Series.Contains("Used", StringComparison.Ordinal) && !d.Series.Contains("Total", StringComparison.Ordinal))
-                .Select(d => d.Series)
-                .Distinct()
+            var diskKeys = latest.Disks.Keys
+                .Where(k => k.StartsWith(id + ":", StringComparison.Ordinal))
+                .OrderBy(k => k[(id.Length + 1)..] == "/" ? 0 : 1)
+                .ThenBy(k => k, StringComparer.Ordinal)
                 .ToList();
 
-            foreach (var series in diskSeries)
+            foreach (var key in diskKeys)
             {
-                var mp = series[$"{id}:disk".Length..]; // "" or ":/mnt"
-                var mountLabel = mp.Length == 0 ? "/" : mp[1..];
-                var d = DpVal(dpMap, series);
-                var dUsed = DpVal(dpMap, $"{id}:diskUsed{mp}");
-                var dTotal = DpVal(dpMap, $"{id}:diskTotal{mp}");
+                var mp = key[(id.Length + 1)..];
+                var d = latest.Disks[key];
+                var b = mp == "/" ? "" : $":{mp}";
+                var mountLabel = mp == "/" ? "Root disk" : mp;
                 string? dDetail = null;
-                if (dUsed.HasValue && dTotal.HasValue)
-                    dDetail = $"{FmtBytes(dUsed.Value)} / {FmtBytes(dTotal.Value)}";
+                if (d.UsedBytes.HasValue && d.TotalBytes.HasValue)
+                    dDetail = $"{FmtBytes(d.UsedBytes.Value)} / {FmtBytes(d.TotalBytes.Value)}";
 
-                var b = mp.Length == 0 ? "" : mp;
-                diskMetrics.Add(Metric("disk" + b, mountLabel == "/" ? "Root disk" : mountLabel, "pct", d, "%", null, dDetail));
-                diskMetrics.Add(Metric("diskUsed" + b, "Disk used", "bytes", dUsed, "bytes", hidden: true));
-                diskMetrics.Add(Metric("diskTotal" + b, "Disk total", "bytes", dTotal, "bytes", hidden: true));
+                diskMetrics.Add(Metric("disk" + b, mountLabel, "pct", Pct(d.UsedBytes, d.TotalBytes), "%", null, dDetail));
+                diskMetrics.Add(Metric("diskUsed" + b, "Disk used", "bytes", d.UsedBytes, "bytes", hidden: true));
+                diskMetrics.Add(Metric("diskTotal" + b, "Disk total", "bytes", d.TotalBytes, "bytes", hidden: true));
             }
 
             var status = Status.Up;
@@ -104,36 +101,51 @@ public sealed class SnapshotReader(Store store)
                 Description = "Host node",
                 Status = status,
                 Uptime = 100.0,
-                Updated = h.UpdatedAt,
+                Updated = h.FetchedAt,
                 Metrics = hostMetrics,
             });
         }
 
         // ---- kubernetes ----
-        foreach (var k in k8s)
+        foreach (var (key, k) in latest.K8sServices)
         {
-            var id = k.Id;
-            double? cpu = k.Cpu;
-            double? ram = k.Ram;
-            var avail = (double)k.Available;
-            var spec = (double)k.Spec;
-            var restarts = k.Restarts;
+            // Key is "namespace:workload"; the frontend id is the bare workload
+            // name (names are unique across namespaces).
+            var sep = key.LastIndexOf(':');
+            var id = sep >= 0 ? key[(sep + 1)..] : key;
+            var ns = sep >= 0 ? key[..sep] : "";
+
+            double? cpu = k.CpuUtilization;
+            double? ram = k.RamUtilization;
+            double? avail = k.ReplicasReady.HasValue ? (double)k.ReplicasReady.Value : null;
+            double? spec = k.ReplicasDesired.HasValue ? (double)k.ReplicasDesired.Value : null;
 
             Status status;
-            if (k.Available <= 0 && k.Spec > 0) status = Status.Down;
-            else if (k.Available < k.Spec) status = Status.Degraded;
-            else if (k.LastProblemAt is { } sinceProblem && now - sinceProblem < DegradedGrace) status = Status.Degraded;
-            else status = Status.Up;
+            if (avail is { } a && spec is { } sp)
+            {
+                if (a <= 0 && sp > 0) status = Status.Down;
+                else if (a < sp) status = Status.Degraded;
+                else status = Status.Up;
+            }
+            else status = Status.Unknown;
+
+            // Grace: a restart or scale event within the last hour keeps it Degraded.
+            if (status == Status.Up && recentEvents.Any(e => e.Name == key && e.Type is "restart" or "scale"))
+                status = Status.Degraded;
+
+            // The restarts cell is the cumulative count (equals the stored
+            // restarts_total).
+            var restarts = k.RestartsTotal;
 
             services.Add(new Service
             {
                 Id = id,
                 Name = id,
                 Group = "kubernetes",
-                Description = k.Namespace,
+                Description = ns,
                 Status = status,
                 Uptime = 100.0,
-                Updated = k.UpdatedAt,
+                Updated = k.FetchedAt,
                 Metrics = new List<Metric>
                 {
                     Metric("replicas", "Replicas", "frac", avail, null, spec),
@@ -144,11 +156,18 @@ public sealed class SnapshotReader(Store store)
             });
         }
 
-        // ---- gpu ----
-        if (gpu is not null)
+        // ---- gpu (one service; values aggregated across all gpu rows) ----
+        if (latest.Gpus.Count > 0)
         {
-            double? gUtil = gpu.Util;
-            double? gVramPct = gpu.VramUsed is { } vu && gpu.VramTotal is { } vt && vt > 0 ? vu / vt * 100 : null;
+            double? gUtil = latest.Gpus.Values.Where(g => g.Utilization.HasValue).Select(g => g.Utilization!.Value).DefaultIfEmpty().Max();
+            double? gVramPct = latest.Gpus.Values
+                .Where(g => g.VramUsedBytes is { } vu && g.VramTotalBytes is { } vt && vt > 0)
+                .Select(g => g.VramUsedBytes!.Value / g.VramTotalBytes!.Value * 100)
+                .DefaultIfEmpty()
+                .Max();
+            double? gTemp = latest.Gpus.Values.Where(g => g.Temperature.HasValue).Select(g => g.Temperature!.Value).DefaultIfEmpty().Max();
+            double? gPower = latest.Gpus.Values.Where(g => g.PowerWatts.HasValue).Select(g => g.PowerWatts!.Value).DefaultIfEmpty().Max();
+            var gpuUpdated = latest.Gpus.Values.Select(g => g.FetchedAt).DefaultIfEmpty().Max();
 
             services.Add(new Service
             {
@@ -158,23 +177,25 @@ public sealed class SnapshotReader(Store store)
                 Description = "GPU",
                 Status = gUtil.HasValue ? Status.Up : Status.Unknown,
                 Uptime = 100.0,
-                Updated = gpu.UpdatedAt,
+                Updated = gpuUpdated,
                 Metrics = new List<Metric>
                 {
                     Metric("util", "Utilisation", "pct", gUtil, "%"),
                     Metric("vram", "VRAM", "pct", gVramPct, "%"),
-                    Metric("temp", "Temp", "c", gpu.Temp, "°C"),
-                    Metric("power", "Power", "w", gpu.Power, "W"),
+                    Metric("temp", "Temp", "c", gTemp, "°C"),
+                    Metric("power", "Power", "w", gPower, "W"),
                 },
             });
         }
 
         // ---- k3s ----
-        if (k3s is not null)
+        if (latest.K3s is { } k3s)
         {
             Status k3sStatus;
-            if (k3s.NodesReady == 0) k3sStatus = Status.Down;
-            else if (k3s.NodesReady < k3s.NodesTotal) k3sStatus = Status.Degraded;
+            var ready = k3s.ReadyNodeCount ?? 0;
+            var total = k3s.NodeCount ?? 0;
+            if (ready == 0) k3sStatus = Status.Down;
+            else if (ready < total) k3sStatus = Status.Degraded;
             else if (k3s.CertDays is { } cd && cd < 7) k3sStatus = Status.Degraded;
             else k3sStatus = Status.Up;
 
@@ -183,37 +204,58 @@ public sealed class SnapshotReader(Store store)
                 Id = "k3s",
                 Name = "k3s cluster",
                 Group = "k3s",
-                Description = $"{k3s.NodesReady}/{k3s.NodesTotal} nodes ready",
+                Description = $"{ready}/{total} nodes ready",
                 Status = k3sStatus,
                 Uptime = 100.0,
-                Updated = k3s.UpdatedAt,
+                Updated = k3s.FetchedAt,
                 Metrics = new List<Metric>
                 {
-                    Metric("nodes", "Nodes ready", "num", k3s.NodesReady, null),
-                    Metric("pods", "Pods", "num", k3s.Pods, null),
-                    Metric("etcdSnapshot", "etcd snapshot", "s", k3s.EtcdSnapshot, "s"),
+                    Metric("nodes", "Nodes ready", "num", k3s.ReadyNodeCount, null),
+                    Metric("pods", "Pods", "num", k3s.PodCount, null),
+                    Metric("etcdSnapshot", "etcd snapshot", "s", k3s.EtcdSnapshotSeconds, "s"),
                     Metric("certDays", "Cert expiry", "d", k3s.CertDays, "d"),
                 },
             });
         }
 
         // ---- docker containers ----
-        foreach (var d in docker)
+        foreach (var (key, d) in latest.DockerServices)
         {
-            var description = !string.IsNullOrEmpty(d.Project) ? $"{d.Instance} · compose: {d.Project}" : d.Instance;
+            // Key is "{instance}:{name}" (raw cAdvisor instance). Reconstruct the
+            // frontend id: bare name when unique, else "instance+name".
+            var sep = key.LastIndexOf(':');
+            var inst = sep >= 0 ? key[..sep] : key;
+            var n = sep >= 0 ? key[(sep + 1)..] : key;
+
+            var id = latest.DockerServices.Values.Count(x => DockerName(x.Name) == n) > 1 ? $"{inst}+{n}" : n;
+            // The description is the host; the frontend builds the display name
+            // "host · container" from it (svcDisplayName in app.js).
+            var description = inst;
+
+            // Grace: a recreate event within the last hour keeps it Degraded.
+            // A stopped container drops out of cAdvisor, so there is no "down" state.
+            var status = recentEvents.Any(e => e.Name == key && e.Type == "recreate")
+                ? Status.Degraded
+                : Status.Up;
+
+            // The restarts cell is the cumulative recreate count (all retained
+            // events, not just the last hour).
+            var restarts = latest.Events.Where(e => e.Name == key && e.Type == "recreate").Sum(e => (double)e.Counter);
+
             services.Add(new Service
             {
-                Id = d.Id,
-                Name = d.Name,
+                Id = id,
+                Name = n,
                 Group = "containers",
                 Description = description,
-                Status = Status.Up,
+                Status = status,
                 Uptime = 100.0,
-                Updated = d.UpdatedAt,
+                Updated = d.FetchedAt,
                 Metrics = new List<Metric>
                 {
-                    Metric("cpu", "CPU", "cores", d.Cpu, "cores"),
-                    Metric("ram", "RAM", "bytes", d.Ram, "B"),
+                    Metric("cpu", "CPU", "cores", d.CpuUtilization, "cores"),
+                    Metric("ram", "RAM", "bytes", d.RamUtilization, "B"),
+                    Metric("restarts", "Restarts", "num", restarts, null),
                 },
             });
         }
@@ -249,10 +291,16 @@ public sealed class SnapshotReader(Store store)
         if (counts.GetValueOrDefault(Status.Down, 0) > 0) overall = Status.Down;
         else if (counts.GetValueOrDefault(Status.Degraded, 0) > 0) overall = Status.Degraded;
 
-        var systemCpu = DpVal(dpMap, "system:cpu");
-        var systemCpuCores = DpVal(dpMap, "system:cpuCores");
-        var systemRam = DpVal(dpMap, "system:ram");
-        var systemGpuUtil = DpVal(dpMap, "system:gpuUtil");
+        // System aggregates, derived from the per-host rows (not stored):
+        // cluster CPU = avg host cpu%, cores = sum of host cores in use,
+        // cluster RAM = sum of host ram bytes / GiB.
+        var hostCpus = latest.Hosts.Values.Where(x => x.CpuUtilization.HasValue).Select(x => x.CpuUtilization!.Value).ToList();
+        var hostCores = latest.Hosts.Values.Where(x => x.CpuCores.HasValue).Select(x => x.CpuCores!.Value).ToList();
+        var hostRamUsed = latest.Hosts.Values.Where(x => x.RamUsedBytes.HasValue).Select(x => x.RamUsedBytes!.Value).ToList();
+        var systemCpu = hostCpus.Count > 0 ? hostCpus.Average() : (double?)null;
+        var systemCpuCores = hostCores.Count > 0 ? hostCores.Sum() : (double?)null;
+        var systemRam = hostRamUsed.Count > 0 ? hostRamUsed.Sum() / 1073741824.0 : (double?)null;
+        var systemGpuUtil = latest.Gpus.Values.Where(g => g.Utilization.HasValue).Select(g => g.Utilization!.Value).DefaultIfEmpty().Max();
 
         var systemMetrics = new List<Metric>
         {
@@ -263,8 +311,8 @@ public sealed class SnapshotReader(Store store)
         };
         systemMetrics.AddRange(hostActuals);
 
-        // llamacpp tokens (from datapoint, which has the cumulative total + detail)
-        if (dpMap.TryGetValue("system:llamacppTokens", out var tokenDp))
+        // llamacpp tokens (restart-safe cumulative total + session detail).
+        if (latest.Tokens.TryGetValue("llamacpp", out var tok) && tok.TotalTokens.HasValue)
         {
             systemMetrics.Add(new Metric
             {
@@ -272,8 +320,8 @@ public sealed class SnapshotReader(Store store)
                 Label = "total tokens",
                 Format = "tokens",
                 Unit = "tokens",
-                Value = tokenDp.Value,
-                Detail = tokenDp.Detail,
+                Value = tok.TotalTokens.Value,
+                Detail = $"session counter: {tok.ReportedTokens ?? 0:0}",
             });
         }
 
@@ -296,11 +344,10 @@ public sealed class SnapshotReader(Store store)
 
     // ---- helpers ----
 
-    private static double? DpVal(Dictionary<string, Datapoint> dpMap, string series)
+    private static string DockerName(string key)
     {
-        if (dpMap.TryGetValue(series, out var dp) && double.IsFinite(dp.Value))
-            return dp.Value;
-        return null;
+        var sep = key.LastIndexOf(':');
+        return sep >= 0 ? key[(sep + 1)..] : key;
     }
 
     private static Metric Metric(string name, string label, string format, double? value, string? unit, double? value2 = null, string? detail = null, bool hidden = false) => new()
@@ -324,4 +371,8 @@ public sealed class SnapshotReader(Store store)
         while (x >= 1024 && u < units.Length - 1) { x /= 1024; u++; }
         return (u == 0 ? x.ToString("F0", CultureInfo.InvariantCulture) : x.ToString("F1", CultureInfo.InvariantCulture)) + " " + units[u];
     }
+
+    /// <summary>Percentage = used/total*100, or null when either is missing or total is 0.</summary>
+    private static double? Pct(double? used, double? total)
+        => used is { } u && total is { } t && t > 0 ? u / t * 100.0 : null;
 }
