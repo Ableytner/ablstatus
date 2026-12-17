@@ -130,12 +130,12 @@ public sealed class SnapshotReader(Store store)
             else status = Status.Unknown;
 
             // Grace: a restart or scale event within the last hour keeps it Degraded.
-            if (status == Status.Up && recentEvents.Any(e => e.Name == key && e.Type is "restart" or "scale"))
+            if (status == Status.Up && recentEvents.Any(e => e.Kind == "k8s" && e.Entity == id && e.Type is "restart" or "scale"))
                 status = Status.Degraded;
 
-            // The restarts cell is the cumulative count (equals the stored
-            // restarts_total).
-            var restarts = k.RestartsTotal;
+            // The restarts cell is the cumulative count (running SUM of the
+            // 'restart' events for this workload).
+            var restarts = latest.Events.Where(e => e.Kind == "k8s" && e.Entity == id && e.Type == "restart").Sum(e => (double)e.Counter);
 
             services.Add(new Service
             {
@@ -223,24 +223,23 @@ public sealed class SnapshotReader(Store store)
         {
             // Key is "{instance}:{name}" (raw cAdvisor instance). Reconstruct the
             // frontend id: bare name when unique, else "instance+name".
-            var sep = key.LastIndexOf(':');
-            var inst = sep >= 0 ? key[..sep] : key;
-            var n = sep >= 0 ? key[(sep + 1)..] : key;
+            var inst = d.Host;
+            var n = d.Container;
 
-            var id = latest.DockerServices.Values.Count(x => DockerName(x.Name) == n) > 1 ? $"{inst}+{n}" : n;
+            var id = latest.DockerServices.Values.Count(x => x.Container == n) > 1 ? $"{inst}+{n}" : n;
             // The description is the host; the frontend builds the display name
             // "host · container" from it (svcDisplayName in app.js).
             var description = inst;
 
             // Grace: a recreate event within the last hour keeps it Degraded.
             // A stopped container drops out of cAdvisor, so there is no "down" state.
-            var status = recentEvents.Any(e => e.Name == key && e.Type == "recreate")
+            var status = recentEvents.Any(e => e.Kind == "docker" && e.Entity == n && e.Host == inst && e.Type == "recreate")
                 ? Status.Degraded
                 : Status.Up;
 
             // The restarts cell is the cumulative recreate count (all retained
             // events, not just the last hour).
-            var restarts = latest.Events.Where(e => e.Name == key && e.Type == "recreate").Sum(e => (double)e.Counter);
+            var restarts = latest.Events.Where(e => e.Kind == "docker" && e.Entity == n && e.Host == inst && e.Type == "recreate").Sum(e => (double)e.Counter);
 
             services.Add(new Service
             {
@@ -311,17 +310,25 @@ public sealed class SnapshotReader(Store store)
         };
         systemMetrics.AddRange(hostActuals);
 
-        // llamacpp tokens (restart-safe cumulative total + session detail).
-        if (latest.Tokens.TryGetValue("llamacpp", out var tok) && tok.TotalTokens.HasValue)
+        // Tokens (restart-safe cumulative total + per-supplier session detail).
+        // Total = sum of each supplier's latest cumulative total; the detail
+        // shows each supplier's raw session counter.
+        if (latest.Tokens.Count > 0)
         {
+            var total = latest.Tokens.Values.Where(t => t.TotalTokens.HasValue).Sum(t => t.TotalTokens!.Value);
+            var detail = latest.Tokens.Values
+                .Where(t => t.ReportedTokens.HasValue)
+                .Select(t => $"{t.Name}: {t.ReportedTokens!.Value:0}")
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToList();
             systemMetrics.Add(new Metric
             {
-                Name = "llamacppTokens",
+                Name = "tokens",
                 Label = "total tokens",
                 Format = "tokens",
                 Unit = "tokens",
-                Value = tok.TotalTokens.Value,
-                Detail = $"session counter: {tok.ReportedTokens ?? 0:0}",
+                Value = total,
+                Detail = detail.Count > 0 ? string.Join(", ", detail) : null,
             });
         }
 
@@ -343,12 +350,6 @@ public sealed class SnapshotReader(Store store)
     }
 
     // ---- helpers ----
-
-    private static string DockerName(string key)
-    {
-        var sep = key.LastIndexOf(':');
-        return sep >= 0 ? key[(sep + 1)..] : key;
-    }
 
     private static Metric Metric(string name, string label, string format, double? value, string? unit, double? value2 = null, string? detail = null, bool hidden = false) => new()
     {

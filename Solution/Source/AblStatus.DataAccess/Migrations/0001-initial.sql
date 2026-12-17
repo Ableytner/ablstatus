@@ -2,80 +2,86 @@ PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 -- ── docker-compose services ──────────────────────────────────────────────
--- Key: "instance:service name"  (e.g. "ainz:ollama") — instance is the raw
--- cAdvisor instance (hostname). One row per tick (fetched_at = tick time);
--- series are bucketed to 5-minute windows and averaged at read time.
+-- Identity: (host, container) — host is the raw cAdvisor instance (hostname),
+-- container is the compose service name. One row per tick (fetched_at = tick
+-- time); series are bucketed to 5-minute windows and averaged at read time.
 -- restarts: not stored — derived from 'recreate' events (SUM of counters).
 CREATE TABLE IF NOT EXISTS "docker-compose-services" (
-    name            TEXT NOT NULL,
+    host            TEXT NOT NULL,
+    container       TEXT NOT NULL,
     fetched_at      TIMESTAMP NOT NULL,
     cpu_utilization REAL,
     ram_utilization REAL,
-    PRIMARY KEY (name, fetched_at)
+    PRIMARY KEY (host, container, fetched_at)
 );
 CREATE INDEX IF NOT EXISTS idx_docker_services_fetched_at ON "docker-compose-services"(fetched_at);
 
 -- ── kubernetes workloads ─────────────────────────────────────────────────
--- Key: "namespace:deployment-name" (Deployment resolved from ReplicaSet, or
--- StatefulSet name). One row per tick; series bucketed/averaged at read time.
+-- Identity: (namespace, workload) — workload is the Deployment name (resolved
+-- from ReplicaSet) or StatefulSet name. One row per tick; series bucketed to
+-- 5-minute windows and averaged at read time.
+-- restarts: not stored — derived from 'restart' events (SUM of counters).
 CREATE TABLE IF NOT EXISTS "kubernetes-services" (
-    name            TEXT NOT NULL,
-    fetched_at      TIMESTAMP NOT NULL,
+    namespace        TEXT NOT NULL,
+    workload         TEXT NOT NULL,
+    fetched_at       TIMESTAMP NOT NULL,
     replicas_desired INTEGER,
     replicas_ready   INTEGER,
     cpu_utilization  REAL,
     ram_utilization  REAL,
-    restarts_total   INTEGER,
-    PRIMARY KEY (name, fetched_at)
+    PRIMARY KEY (namespace, workload, fetched_at)
 );
 CREATE INDEX IF NOT EXISTS idx_k8s_services_fetched_at ON "kubernetes-services"(fetched_at);
 
 -- ── hosts ────────────────────────────────────────────────────────────────
--- Key: hostname. One row per tick; series bucketed/averaged at read time.
+-- Identity: host (display hostname). One row per tick; series bucketed to
+-- 5-minute windows and averaged at read time.
 CREATE TABLE IF NOT EXISTS hosts (
-    name                 TEXT NOT NULL,
-    fetched_at           TIMESTAMP NOT NULL,
-    cpu_utilization      REAL,   -- 0-100 %, "<host>:cpu"
-    cpu_cores            REAL,   -- cores in use, "system:cpuByHost:<host>"
-    cpu_total_cores      REAL,   -- total cores, "system:cpuTotalByHost:<host>"
-    ram_total_bytes      REAL,   -- "system:ramTotalByHost:<host>"
-    ram_used_bytes       REAL,   -- "system:ramByHost:<host>"; "<host>:ram" = used/total*100
-    disk_total_bytes     REAL,   -- root disk, "<host>:diskTotal"
-    disk_used_bytes      REAL,   -- root disk, "<host>:diskUsed"
-    PRIMARY KEY (name, fetched_at)
+    host            TEXT NOT NULL,
+    fetched_at      TIMESTAMP NOT NULL,
+    cpu_utilization REAL,   -- 0-100 %, "<host>:cpu"
+    cpu_cores       REAL,   -- cores in use, "system:cpuByHost:<host>"
+    cpu_total_cores REAL,   -- total cores, "system:cpuTotalByHost:<host>"
+    ram_total_bytes REAL,   -- "system:ramTotalByHost:<host>"
+    ram_used_bytes  REAL,   -- "system:ramByHost:<host>"; "<host>:ram" = used/total*100
+    PRIMARY KEY (host, fetched_at)
 );
 CREATE INDEX IF NOT EXISTS idx_hosts_fetched_at ON hosts(fetched_at);
 
 -- ── disks ────────────────────────────────────────────────────────────────
--- Key: "hostname:mountpath" (e.g. "ableytner:/"). One row per fetch.
+-- Identity: (host, mount). One row per tick; series bucketed to 5-minute
+-- windows and averaged at read time.
 CREATE TABLE IF NOT EXISTS disks (
-    name             TEXT NOT NULL,
-    fetched_at       TIMESTAMP NOT NULL,
-    total_bytes      REAL,
-    used_bytes       REAL,   -- "<host>:disk" = used/total*100
-    PRIMARY KEY (name, fetched_at)
+    host        TEXT NOT NULL,
+    mount       TEXT NOT NULL,
+    fetched_at  TIMESTAMP NOT NULL,
+    total_bytes REAL,
+    used_bytes  REAL,   -- "<host>:disk" = used/total*100
+    PRIMARY KEY (host, mount, fetched_at)
 );
 CREATE INDEX IF NOT EXISTS idx_disks_fetched_at ON disks(fetched_at);
 
 -- ── gpus ─────────────────────────────────────────────────────────────────
--- Key: "hostname:gpu name" (e.g. "ableytner:0"). One row per fetch, full
--- history (util, vram, temp, power) — same shape as the other bucketed tables.
+-- Identity: (host, gpu). One row per tick, full history (util, vram, temp,
+-- power) — same shape as the other bucketed tables.
 CREATE TABLE IF NOT EXISTS gpus (
-    name             TEXT NOT NULL,
+    host             TEXT NOT NULL,
+    gpu              TEXT NOT NULL,
     fetched_at       TIMESTAMP NOT NULL,
     utilization      REAL,
     vram_total_bytes REAL,
     vram_used_bytes  REAL,
     temperature      REAL,
     power_watts      REAL,
-    PRIMARY KEY (name, fetched_at)
+    PRIMARY KEY (host, gpu, fetched_at)
 );
 CREATE INDEX IF NOT EXISTS idx_gpus_fetched_at ON gpus(fetched_at);
 
 -- ── tokens ───────────────────────────────────────────────────────────────
--- Key: hardcoded "llamacpp". One row per fetch.
--- total_tokens: monotonically increasing (handles llamacpp restart/shrink).
--- reported_tokens: raw value reported by llamacpp this fetch.
+-- Identity: name (the supplier's container name, e.g. "llama-server"). One row
+-- per tick per supplier. The overview cell sums each supplier's latest total.
+-- total_tokens: monotonically increasing (handles supplier restart/shrink).
+-- reported_tokens: raw value reported by the supplier this fetch.
 CREATE TABLE IF NOT EXISTS tokens (
     name             TEXT NOT NULL,
     fetched_at       TIMESTAMP NOT NULL,
@@ -86,7 +92,7 @@ CREATE TABLE IF NOT EXISTS tokens (
 CREATE INDEX IF NOT EXISTS idx_tokens_fetched_at ON tokens(fetched_at);
 
 -- ── k3s cluster ──────────────────────────────────────────────────────────
--- Not keyed (only ever one cluster). One row per fetch, 7-day pruned.
+-- Not keyed (only ever one cluster). One row per tick, 7-day pruned.
 CREATE TABLE IF NOT EXISTS k3s (
     fetched_at              TIMESTAMP NOT NULL PRIMARY KEY,
     node_count              INTEGER,   -- total nodes (status: ready < total => degraded)
@@ -98,16 +104,26 @@ CREATE TABLE IF NOT EXISTS k3s (
 CREATE INDEX IF NOT EXISTS idx_k3s_fetched_at ON k3s(fetched_at);
 
 -- ── events ───────────────────────────────────────────────────────────────
--- Key: "hostname:service name" (docker/k8s) or "hostname" (host-only events).
--- One row per occurrence. PK = (name, occurred_at, type) so a pod restart and
--- a scale at the same timestamp do not collide.
---   counter: restart/recreate = 1; scale = new targeted pod count; host restart = 1.
+-- Discrete changes, append-only. Identity mirrors the wide tables:
+--   kind 'host'   → entity = host name
+--   kind 'k8s'    → entity = workload name (namespace implicit; names are
+--                   unique across namespaces)
+--   kind 'docker' → entity = container name, host = host name
+--   kind 'k3s'    → entity = 'k3s', host NULL
+-- PK includes (occurred_at, type) so a restart and a scale at the same
+-- timestamp do not collide. counter: restart/recreate = delta count;
+-- scale = new targeted count (k8s spec / k3s node count); host-restart = 1.
+-- host is NOT NULL (defaults to '') so the PK stays unique: SQLite treats NULLs
+-- in a PK as distinct, which would break INSERT OR IGNORE idempotency for the
+-- non-docker kinds (k8s/host/k3s) that carry no host.
 CREATE TABLE IF NOT EXISTS events (
-    name         TEXT NOT NULL,
-    occurred_at  TIMESTAMP NOT NULL,
-    type         TEXT NOT NULL,   -- 'restart' | 'recreate' | 'scale' | 'host-restart'
-    counter      INTEGER NOT NULL,
-    PRIMARY KEY (name, occurred_at, type)
+    entity      TEXT NOT NULL,
+    kind        TEXT NOT NULL,   -- 'host' | 'k8s' | 'docker' | 'k3s'
+    host        TEXT NOT NULL DEFAULT '',
+    occurred_at TIMESTAMP NOT NULL,
+    type        TEXT NOT NULL,   -- 'restart' | 'recreate' | 'scale' | 'host-restart'
+    counter     INTEGER NOT NULL,
+    PRIMARY KEY (entity, kind, host, occurred_at, type)
 );
-CREATE INDEX IF NOT EXISTS idx_events_name_occurred ON events(name, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_events_entity_occurred ON events(entity, kind, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at);

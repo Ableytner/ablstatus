@@ -68,9 +68,9 @@ public sealed class Store : IDisposable
 
     /// <summary>
     /// Persists one fetch: upserts every bucketed row and appends every event,
-    /// in a single transaction (one commit total). Rows are keyed by
-    /// (name, fetched_at) so a re-fetch of the same 5-minute window overwrites
-    /// the same row instead of appending a duplicate.
+    /// in a single transaction (one commit total). Rows are keyed by their
+    /// identity + fetched_at, so a re-fetch of the same tick overwrites the same
+    /// row instead of appending a duplicate.
     /// </summary>
     public void WriteTick(TickData data)
     {
@@ -82,21 +82,18 @@ public sealed class Store : IDisposable
             using var cmd = db.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText =
-                "INSERT INTO hosts (name, fetched_at, cpu_utilization, cpu_cores, cpu_total_cores, ram_total_bytes, ram_used_bytes, disk_total_bytes, disk_used_bytes) " +
-                "VALUES ($n, $t, $cpu, $cores, $coresTotal, $ramTotal, $ramUsed, $diskTotal, $diskUsed) " +
-                "ON CONFLICT(name, fetched_at) DO UPDATE SET " +
+                "INSERT INTO hosts (host, fetched_at, cpu_utilization, cpu_cores, cpu_total_cores, ram_total_bytes, ram_used_bytes) " +
+                "VALUES ($host, $t, $cpu, $cores, $coresTotal, $ramTotal, $ramUsed) " +
+                "ON CONFLICT(host, fetched_at) DO UPDATE SET " +
                 "cpu_utilization = excluded.cpu_utilization, cpu_cores = excluded.cpu_cores, cpu_total_cores = excluded.cpu_total_cores, " +
-                "ram_total_bytes = excluded.ram_total_bytes, ram_used_bytes = excluded.ram_used_bytes, " +
-                "disk_total_bytes = excluded.disk_total_bytes, disk_used_bytes = excluded.disk_used_bytes;";
-            cmd.Parameters.AddWithValue("$n", h.Name);
+                "ram_total_bytes = excluded.ram_total_bytes, ram_used_bytes = excluded.ram_used_bytes;";
+            cmd.Parameters.AddWithValue("$host", h.Host);
             cmd.Parameters.AddWithValue("$t", h.FetchedAt.ToUniversalTime().ToString("o"));
             cmd.Parameters.AddWithValue("$cpu", Val(h.CpuUtilization));
             cmd.Parameters.AddWithValue("$cores", Val(h.CpuCores));
             cmd.Parameters.AddWithValue("$coresTotal", Val(h.CpuTotalCores));
             cmd.Parameters.AddWithValue("$ramTotal", Val(h.RamTotalBytes));
             cmd.Parameters.AddWithValue("$ramUsed", Val(h.RamUsedBytes));
-            cmd.Parameters.AddWithValue("$diskTotal", Val(h.DiskTotalBytes));
-            cmd.Parameters.AddWithValue("$diskUsed", Val(h.DiskUsedBytes));
             cmd.ExecuteNonQuery();
         }
 
@@ -105,10 +102,11 @@ public sealed class Store : IDisposable
             using var cmd = db.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText =
-                "INSERT INTO disks (name, fetched_at, total_bytes, used_bytes) " +
-                "VALUES ($n, $t, $total, $used) " +
-                "ON CONFLICT(name, fetched_at) DO UPDATE SET total_bytes = excluded.total_bytes, used_bytes = excluded.used_bytes;";
-            cmd.Parameters.AddWithValue("$n", d.Name);
+                "INSERT INTO disks (host, mount, fetched_at, total_bytes, used_bytes) " +
+                "VALUES ($host, $mount, $t, $total, $used) " +
+                "ON CONFLICT(host, mount, fetched_at) DO UPDATE SET total_bytes = excluded.total_bytes, used_bytes = excluded.used_bytes;";
+            cmd.Parameters.AddWithValue("$host", d.Host);
+            cmd.Parameters.AddWithValue("$mount", d.Mount);
             cmd.Parameters.AddWithValue("$t", d.FetchedAt.ToUniversalTime().ToString("o"));
             cmd.Parameters.AddWithValue("$total", Val(d.TotalBytes));
             cmd.Parameters.AddWithValue("$used", Val(d.UsedBytes));
@@ -120,10 +118,11 @@ public sealed class Store : IDisposable
             using var cmd = db.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText =
-                "INSERT INTO \"docker-compose-services\" (name, fetched_at, cpu_utilization, ram_utilization) " +
-                "VALUES ($n, $t, $cpu, $ram) " +
-                "ON CONFLICT(name, fetched_at) DO UPDATE SET cpu_utilization = excluded.cpu_utilization, ram_utilization = excluded.ram_utilization;";
-            cmd.Parameters.AddWithValue("$n", d.Name);
+                "INSERT INTO \"docker-compose-services\" (host, container, fetched_at, cpu_utilization, ram_utilization) " +
+                "VALUES ($host, $container, $t, $cpu, $ram) " +
+                "ON CONFLICT(host, container, fetched_at) DO UPDATE SET cpu_utilization = excluded.cpu_utilization, ram_utilization = excluded.ram_utilization;";
+            cmd.Parameters.AddWithValue("$host", d.Host);
+            cmd.Parameters.AddWithValue("$container", d.Container);
             cmd.Parameters.AddWithValue("$t", d.FetchedAt.ToUniversalTime().ToString("o"));
             cmd.Parameters.AddWithValue("$cpu", Val(d.CpuUtilization));
             cmd.Parameters.AddWithValue("$ram", Val(d.RamUtilization));
@@ -135,17 +134,17 @@ public sealed class Store : IDisposable
             using var cmd = db.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText =
-                "INSERT INTO \"kubernetes-services\" (name, fetched_at, replicas_desired, replicas_ready, cpu_utilization, ram_utilization, restarts_total) " +
-                "VALUES ($n, $t, $desired, $ready, $cpu, $ram, $restarts) " +
-                "ON CONFLICT(name, fetched_at) DO UPDATE SET replicas_desired = excluded.replicas_desired, replicas_ready = excluded.replicas_ready, " +
-                "cpu_utilization = excluded.cpu_utilization, ram_utilization = excluded.ram_utilization, restarts_total = excluded.restarts_total;";
-            cmd.Parameters.AddWithValue("$n", k.Name);
+                "INSERT INTO \"kubernetes-services\" (namespace, workload, fetched_at, replicas_desired, replicas_ready, cpu_utilization, ram_utilization) " +
+                "VALUES ($ns, $workload, $t, $desired, $ready, $cpu, $ram) " +
+                "ON CONFLICT(namespace, workload, fetched_at) DO UPDATE SET replicas_desired = excluded.replicas_desired, replicas_ready = excluded.replicas_ready, " +
+                "cpu_utilization = excluded.cpu_utilization, ram_utilization = excluded.ram_utilization;";
+            cmd.Parameters.AddWithValue("$ns", k.Namespace);
+            cmd.Parameters.AddWithValue("$workload", k.Workload);
             cmd.Parameters.AddWithValue("$t", k.FetchedAt.ToUniversalTime().ToString("o"));
             cmd.Parameters.AddWithValue("$desired", Val(k.ReplicasDesired));
             cmd.Parameters.AddWithValue("$ready", Val(k.ReplicasReady));
             cmd.Parameters.AddWithValue("$cpu", Val(k.CpuUtilization));
             cmd.Parameters.AddWithValue("$ram", Val(k.RamUtilization));
-            cmd.Parameters.AddWithValue("$restarts", Val(k.RestartsTotal));
             cmd.ExecuteNonQuery();
         }
 
@@ -154,11 +153,12 @@ public sealed class Store : IDisposable
             using var cmd = db.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText =
-                "INSERT INTO gpus (name, fetched_at, utilization, vram_total_bytes, vram_used_bytes, temperature, power_watts) " +
-                "VALUES ($n, $t, $u, $vramTotal, $vramUsed, $temp, $power) " +
-                "ON CONFLICT(name, fetched_at) DO UPDATE SET utilization = excluded.utilization, vram_total_bytes = excluded.vram_total_bytes, " +
+                "INSERT INTO gpus (host, gpu, fetched_at, utilization, vram_total_bytes, vram_used_bytes, temperature, power_watts) " +
+                "VALUES ($host, $gpu, $t, $u, $vramTotal, $vramUsed, $temp, $power) " +
+                "ON CONFLICT(host, gpu, fetched_at) DO UPDATE SET utilization = excluded.utilization, vram_total_bytes = excluded.vram_total_bytes, " +
                 "vram_used_bytes = excluded.vram_used_bytes, temperature = excluded.temperature, power_watts = excluded.power_watts;";
-            cmd.Parameters.AddWithValue("$n", g.Name);
+            cmd.Parameters.AddWithValue("$host", g.Host);
+            cmd.Parameters.AddWithValue("$gpu", g.Gpu);
             cmd.Parameters.AddWithValue("$t", g.FetchedAt.ToUniversalTime().ToString("o"));
             cmd.Parameters.AddWithValue("$u", Val(g.Utilization));
             cmd.Parameters.AddWithValue("$vramTotal", Val(g.VramTotalBytes));
@@ -174,9 +174,9 @@ public sealed class Store : IDisposable
             cmd.Transaction = tx;
             cmd.CommandText =
                 "INSERT INTO tokens (name, fetched_at, total_tokens, reported_tokens) " +
-                "VALUES ($n, $t, $total, $reported) " +
+                "VALUES ($name, $t, $total, $reported) " +
                 "ON CONFLICT(name, fetched_at) DO UPDATE SET total_tokens = excluded.total_tokens, reported_tokens = excluded.reported_tokens;";
-            cmd.Parameters.AddWithValue("$n", t.Name);
+            cmd.Parameters.AddWithValue("$name", t.Name);
             cmd.Parameters.AddWithValue("$t", t.FetchedAt.ToUniversalTime().ToString("o"));
             cmd.Parameters.AddWithValue("$total", Val(t.TotalTokens));
             cmd.Parameters.AddWithValue("$reported", Val(t.ReportedTokens));
@@ -205,11 +205,16 @@ public sealed class Store : IDisposable
         {
             using var cmd = db.CreateCommand();
             cmd.Transaction = tx;
-            // INSERT OR IGNORE: the PK (name, occurred_at, type) makes a
-            // re-emitted event a no-op, so ticks are idempotent.
+            // INSERT OR IGNORE: the PK (entity, kind, host, occurred_at, type)
+            // makes a re-emitted event a no-op, so ticks are idempotent.
             cmd.CommandText =
-                "INSERT OR IGNORE INTO events (name, occurred_at, type, counter) VALUES ($n, $t, $type, $counter);";
-            cmd.Parameters.AddWithValue("$n", e.Name);
+                "INSERT OR IGNORE INTO events (entity, kind, host, occurred_at, type, counter) VALUES ($entity, $kind, $host, $t, $type, $counter);";
+            cmd.Parameters.AddWithValue("$entity", e.Entity);
+            cmd.Parameters.AddWithValue("$kind", e.Kind);
+            // Normalize a missing host to '' (not NULL) so the PK stays unique
+            // and INSERT OR IGNORE remains idempotent (SQLite treats NULLs in a
+            // PK as distinct).
+            cmd.Parameters.AddWithValue("$host", e.Host ?? "");
             cmd.Parameters.AddWithValue("$t", e.OccurredAt.ToUniversalTime().ToString("o"));
             cmd.Parameters.AddWithValue("$type", e.Type);
             cmd.Parameters.AddWithValue("$counter", e.Counter);
@@ -224,7 +229,7 @@ public sealed class Store : IDisposable
     // ------------------------------------------------------------------
 
     /// <summary>
-    /// Reads the latest tick row per name from every table, plus all events
+    /// Reads the latest tick row per identity from every table, plus all events
     /// within the last <paramref name="eventWindow"/> (for the 1h grace and the
     /// restart/scale cells). Returns an empty <see cref="LatestData"/> when
     /// nothing has been persisted yet.
@@ -234,37 +239,37 @@ public sealed class Store : IDisposable
         var result = new LatestData();
         using var db = Connect();
 
-        // Latest tick row per name (rn = 1), so an entity missing from the
+        // Latest tick row per identity (rn = 1), so an entity missing from the
         // newest tick still shows its last known values.
         foreach (var h in QueryRows<HostRow>(db,
-                "SELECT name, fetched_at, cpu_utilization, cpu_cores, cpu_total_cores, ram_total_bytes, ram_used_bytes, disk_total_bytes, disk_used_bytes FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY name ORDER BY fetched_at DESC) rn FROM hosts) WHERE rn = 1;",
+                "SELECT host, fetched_at, cpu_utilization, cpu_cores, cpu_total_cores, ram_total_bytes, ram_used_bytes FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY host ORDER BY fetched_at DESC) rn FROM hosts) WHERE rn = 1;",
                 ReadHostRow))
         {
-            result.Hosts[h.Name] = h;
+            result.Hosts[h.Host] = h;
         }
         foreach (var d in QueryRows<DiskRow>(db,
-                "SELECT name, fetched_at, total_bytes, used_bytes FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY name ORDER BY fetched_at DESC) rn FROM disks) WHERE rn = 1;",
+                "SELECT host, mount, fetched_at, total_bytes, used_bytes FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY host, mount ORDER BY fetched_at DESC) rn FROM disks) WHERE rn = 1;",
                 ReadDiskRow))
         {
-            result.Disks[d.Name] = d;
+            result.Disks[diskKey(d.Host, d.Mount)] = d;
         }
         foreach (var d in QueryRows<DockerServiceRow>(db,
-                "SELECT name, fetched_at, cpu_utilization, ram_utilization FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY name ORDER BY fetched_at DESC) rn FROM \"docker-compose-services\") WHERE rn = 1;",
+                "SELECT host, container, fetched_at, cpu_utilization, ram_utilization FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY host, container ORDER BY fetched_at DESC) rn FROM \"docker-compose-services\") WHERE rn = 1;",
                 ReadDockerRow))
         {
-            result.DockerServices[d.Name] = d;
+            result.DockerServices[diskKey(d.Host, d.Container)] = d;
         }
         foreach (var k in QueryRows<K8sServiceRow>(db,
-                "SELECT name, fetched_at, replicas_desired, replicas_ready, cpu_utilization, ram_utilization, restarts_total FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY name ORDER BY fetched_at DESC) rn FROM \"kubernetes-services\") WHERE rn = 1;",
+                "SELECT namespace, workload, fetched_at, replicas_desired, replicas_ready, cpu_utilization, ram_utilization FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY namespace, workload ORDER BY fetched_at DESC) rn FROM \"kubernetes-services\") WHERE rn = 1;",
                 ReadK8sRow))
         {
-            result.K8sServices[k.Name] = k;
+            result.K8sServices[diskKey(k.Namespace, k.Workload)] = k;
         }
         foreach (var g in QueryRows<GpuRow>(db,
-                "SELECT name, fetched_at, utilization, vram_total_bytes, vram_used_bytes, temperature, power_watts FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY name ORDER BY fetched_at DESC) rn FROM gpus) WHERE rn = 1;",
+                "SELECT host, gpu, fetched_at, utilization, vram_total_bytes, vram_used_bytes, temperature, power_watts FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY host, gpu ORDER BY fetched_at DESC) rn FROM gpus) WHERE rn = 1;",
                 ReadGpuRow))
         {
-            result.Gpus[g.Name] = g;
+            result.Gpus[diskKey(g.Host, g.Gpu)] = g;
         }
         foreach (var t in QueryRows<TokenRow>(db,
                 "SELECT name, fetched_at, total_tokens, reported_tokens FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY name ORDER BY fetched_at DESC) rn FROM tokens) WHERE rn = 1;",
@@ -294,17 +299,19 @@ public sealed class Store : IDisposable
         var cutoff = DateTime.UtcNow - eventWindow;
         using (var cmd = db.CreateCommand())
         {
-            cmd.CommandText = "SELECT name, occurred_at, type, counter FROM events WHERE occurred_at >= $t ORDER BY occurred_at ASC;";
+            cmd.CommandText = "SELECT entity, kind, host, occurred_at, type, counter FROM events WHERE occurred_at >= $t ORDER BY occurred_at ASC;";
             cmd.Parameters.AddWithValue("$t", cutoff.ToUniversalTime().ToString("o"));
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
                 result.Events.Add(new EventRow
                 {
-                    Name = reader.GetString(0),
-                    OccurredAt = ParseTs(reader, 1),
-                    Type = reader.GetString(2),
-                    Counter = reader.GetInt32(3),
+                    Entity = reader.GetString(0),
+                    Kind = reader.GetString(1),
+                    Host = reader.IsDBNull(2) ? null : reader.GetString(2),
+                    OccurredAt = ParseTs(reader, 2 + 1),
+                    Type = reader.GetString(4),
+                    Counter = reader.GetInt32(5),
                 });
             }
         }
@@ -313,18 +320,33 @@ public sealed class Store : IDisposable
     }
 
     /// <summary>
-    /// Returns the counter of the most recent 'scale' event for the given k8s
-    /// name, or null if there is none. The collector uses this as the scale
+    /// Returns the counter of the most recent k8s 'scale' event for the given
+    /// workload, or null if there is none. The collector uses this as the scale
     /// baseline (§7.2): a new spec differing from the last scale counter emits a
     /// scale event.
     /// </summary>
-    public int? ReadLastScaleCounter(string name)
+    public int? ReadLastScaleCounter(string workload)
     {
         using var db = Connect();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT counter FROM events WHERE name = $n AND type = 'scale' ORDER BY occurred_at DESC LIMIT 1;";
-        cmd.Parameters.AddWithValue("$n", name);
+        cmd.CommandText = "SELECT counter FROM events WHERE kind = 'k8s' AND entity = $e AND type = 'scale' ORDER BY occurred_at DESC LIMIT 1;";
+        cmd.Parameters.AddWithValue("$e", workload);
         return cmd.ExecuteScalar() is int c ? c : null;
+    }
+
+    /// <summary>
+    /// Returns the running SUM of 'restart' event counters for the given k8s
+    /// workload (0 when none). The collector uses this as the restart baseline:
+    /// a Prometheus cumulative that has grown past it emits a restart event with
+    /// counter = the delta, so the event sum always equals the true cumulative.
+    /// </summary>
+    public int ReadRestartCounter(string workload)
+    {
+        using var db = Connect();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT COALESCE(SUM(counter), 0) FROM events WHERE kind = 'k8s' AND entity = $e AND type = 'restart';";
+        cmd.Parameters.AddWithValue("$e", workload);
+        return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
     }
 
     // ------------------------------------------------------------------
@@ -336,9 +358,10 @@ public sealed class Store : IDisposable
     /// <see cref="Series"/> per requested name (in request order). Unknown names
     /// yield an empty series. Ticks are bucketed into 5-minute windows at read
     /// time: gauge columns are averaged across the ticks in a window, cumulative
-    /// counters (k8s restarts_total, token totals) take the window's last value.
-    /// Each point is one 5-minute bucket, so the caller's Downsample is a no-op
-    /// for the default 5m step.
+    /// counters (token totals) take the window's last value. Event series
+    /// (restarts/recreates) are the running SUM of event counters. Each point is
+    /// one 5-minute bucket, so the caller's Downsample is a no-op for the
+    /// default 5m step.
     /// </summary>
     public List<Series> ReadSeries(IReadOnlyList<string> names, DateTime since)
     {
@@ -350,69 +373,27 @@ public sealed class Store : IDisposable
             var series = new Series { Name = name, Points = new List<MetricPoint>() };
             result.Add(series);
 
-            if (!TryResolveSeries(db, name, out var table, out var column, out var key, out var agg, out var eventType))
+            if (!TryResolveSeries(db, name, out var target))
             {
                 continue;
             }
 
-            string sql;
-            if (eventType is not null)
+            if (target.EventType is not null)
             {
-                // Cumulative event series (e.g. docker restarts): a step line of
-                // the running total of counters for this key. A baseline point at
-                // `since` and a hold point at `now` bracket the in-range events.
-                // $since limits which event points are shown, not what is summed.
-                sql = "SELECT e.occurred_at, " +
-                      "(SELECT SUM(e2.counter) FROM events e2 WHERE e2.name = e.name AND e2.type = e.type AND e2.occurred_at <= e.occurred_at) AS v " +
-                      "FROM events e WHERE e.name = $key AND e.type = $etype AND e.occurred_at >= $since ORDER BY e.occurred_at ASC;";
-            }
-            else if (key is null && agg is null)
-            {
-                // Single un-keyed entity (k3s): one row per tick, no name column.
-                // The bucket value is the aggregate over the ticks in the window.
-                sql =
-                    "SELECT " + BucketExpr + " AS bucket, " + InnerAggExpr(column) + "(" + column + ") AS v " +
-                    $"FROM {table} WHERE fetched_at >= $since " +
-                    "GROUP BY bucket ORDER BY bucket ASC;";
-            }
-            else if (key is null)
-            {
-                // Cross-entity series (system/gpu over hosts/gpus): per-entity
-                // bucket value first (gauge average / counter last), then the
-                // cross-entity aggregate over those per-entity values — so a SUM
-                // is not multiplied by the number of ticks in the window.
-                sql =
-                    "SELECT bucket, " + AggExpr("v", agg) + " AS v FROM (" +
-                    "SELECT bucket, name, " + InnerAggExpr(column) + "(col) AS v FROM (" +
-                    $"SELECT {BucketExpr} AS bucket, name, {column} AS col FROM {table} WHERE fetched_at >= $since" +
-                    ") GROUP BY bucket, name" +
-                    ") GROUP BY bucket ORDER BY bucket ASC;";
-            }
-            else
-            {
-                // Per-entity series: one point per 5-minute bucket.
-                sql =
-                    "SELECT " + BucketExpr + " AS bucket, " + InnerAggExpr(column) + "(" + column + ") AS v " +
-                    $"FROM {table} WHERE name = $key AND fetched_at >= $since " +
-                    "GROUP BY bucket ORDER BY bucket ASC;";
-            }
-            using var cmd = db.CreateCommand();
-            cmd.CommandText = sql;
-            if (key is not null)
-            {
-                cmd.Parameters.AddWithValue("$key", key);
-            }
-            if (eventType is not null)
-            {
-                cmd.Parameters.AddWithValue("$etype", eventType);
-            }
-            cmd.Parameters.AddWithValue("$since", since.ToUniversalTime().ToString("o"));
+                // Cumulative event series (k8s restarts, docker recreates): a step
+                // line of the running total of counters for this identity. A
+                // baseline point at `since` and a hold point at `now` bracket the
+                // in-range events. $since limits which event points are shown,
+                // not what is summed.
+                using var cmd = db.CreateCommand();
+                cmd.CommandText =
+                    "SELECT e.occurred_at, " +
+                    "(SELECT SUM(e2.counter) FROM events e2 WHERE e2.entity = e.entity AND e2.kind = e.kind AND e2.host IS e.host AND e2.type = e.type AND e2.occurred_at <= e.occurred_at) AS v " +
+                    "FROM events e WHERE " + target.EventWhere + " AND e.type = $etype AND e.occurred_at >= $since ORDER BY e.occurred_at ASC;";
+                AddEventParams(cmd, target);
+                cmd.Parameters.AddWithValue("$etype", target.EventType);
+                cmd.Parameters.AddWithValue("$since", since.ToUniversalTime().ToString("o"));
 
-            if (eventType is not null)
-            {
-                // The first event's running total already includes every restart
-                // before `since`, so the baseline (the value at `since`) is that
-                // total minus the counters of the events at the first timestamp.
                 var eventPoints = new List<MetricPoint>();
                 using (var reader = cmd.ExecuteReader())
                 {
@@ -422,9 +403,12 @@ public sealed class Store : IDisposable
                         eventPoints.Add(new MetricPoint { Timestamp = ParseTs(reader, 0), Value = reader.GetDouble(1) });
                     }
                 }
+                // The first event's running total already includes every event
+                // before `since`, so the baseline (the value at `since`) is that
+                // total minus the counters of the events at the first timestamp.
                 var baseline = eventPoints.Count == 0
-                    ? ReadEventCounter(db, key!, eventType!, since, inclusive: false)
-                    : eventPoints[0].Value - ReadEventCounter(db, key!, eventType!, eventPoints[0].Timestamp, inclusive: true);
+                    ? ReadEventCounter(db, target, since, inclusive: false)
+                    : eventPoints[0].Value - ReadEventCounter(db, target, eventPoints[0].Timestamp, inclusive: true);
                 var now = DateTime.UtcNow;
                 series.Points.Add(new MetricPoint { Timestamp = since, Value = baseline });
                 series.Points.AddRange(eventPoints);
@@ -432,6 +416,43 @@ public sealed class Store : IDisposable
             }
             else
             {
+                string sql;
+                if (target.Where.Length == 0 && target.Agg is null)
+                {
+                    // Single un-keyed entity (k3s): one row per tick, no identity.
+                    // The bucket value is the aggregate over the ticks in the window.
+                    sql =
+                        "SELECT " + BucketExpr + " AS bucket, " + InnerAggExpr(target.Column) + "(" + ColumnExpr(target.Column) + ") AS v " +
+                        $"FROM {target.Table} WHERE fetched_at >= $since " +
+                        "GROUP BY bucket ORDER BY bucket ASC;";
+                }
+                else if (target.Where.Length == 0)
+                {
+                    // Cross-entity series (system over hosts, gpu over gpus,
+                    // tokens summed over suppliers): per-entity bucket value first
+                    // (gauge average / counter last), then the cross-entity
+                    // aggregate over those per-entity values — so a SUM is not
+                    // multiplied by the number of ticks in the window.
+                    sql =
+                        "SELECT bucket, " + AggExpr("v", target.Agg) + " AS v FROM (" +
+                        "SELECT bucket, " + target.GroupBy + ", " + InnerAggExpr(target.Column) + "(col) AS v FROM (" +
+                        $"SELECT {BucketExpr} AS bucket, {target.GroupBy}, {ColumnExpr(target.Column)} AS col FROM {target.Table} WHERE fetched_at >= $since" +
+                        $") GROUP BY bucket, {target.GroupBy}" +
+                        ") GROUP BY bucket ORDER BY bucket ASC;";
+                }
+                else
+                {
+                    // Per-entity series: one point per 5-minute bucket.
+                    sql =
+                        "SELECT " + BucketExpr + " AS bucket, " + InnerAggExpr(target.Column) + "(" + ColumnExpr(target.Column) + ") AS v " +
+                        $"FROM {target.Table} WHERE {target.Where} AND fetched_at >= $since " +
+                        "GROUP BY bucket ORDER BY bucket ASC;";
+                }
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = sql;
+                AddTargetParams(cmd, target);
+                cmd.Parameters.AddWithValue("$since", since.ToUniversalTime().ToString("o"));
+
                 using var reader = cmd.ExecuteReader();
                 while (reader.Read())
                 {
@@ -456,12 +477,20 @@ public sealed class Store : IDisposable
         "strftime('%Y-%m-%d %H:%M:00', fetched_at, '-' || (strftime('%s', fetched_at) % 300) || ' seconds')";
 
     /// <summary>
+    /// Wraps a column expression in parentheses when it is an arithmetic
+    /// expression (so "col * 100.0 / NULLIF(...)" aggregates correctly); bare
+    /// column names pass through.
+    /// </summary>
+    private static string ColumnExpr(string column) =>
+        column.Contains(' ') ? "(" + column + ")" : column;
+
+    /// <summary>
     /// The per-tick aggregate for a column: cumulative counters keep the window's
     /// last (MAX) value — averaging a running total is meaningless — while gauges
     /// are averaged across the ticks in the window.
     /// </summary>
     private static string InnerAggExpr(string column) =>
-        column is "restarts_total" or "total_tokens" or "reported_tokens" ? "MAX" : "AVG";
+        column is "total_tokens" or "reported_tokens" ? "MAX" : "AVG";
 
     /// <summary>
     /// Parses a bucket-start string (a UTC wall-clock, no offset marker) to a
@@ -471,17 +500,17 @@ public sealed class Store : IDisposable
         DateTime.Parse(s, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal);
 
     /// <summary>
-    /// The sum of event counters for a key+type, strictly before (or, when
+    /// The sum of event counters for an identity, strictly before (or, when
     /// <paramref name="inclusive"/>, up to and including) <paramref name="bound"/>.
-    /// Anchors the baseline of a cumulative event series (docker restarts).
+    /// Anchors the baseline of a cumulative event series.
     /// </summary>
-    private static double ReadEventCounter(SqliteConnection db, string key, string eventType, DateTime bound, bool inclusive)
+    private static double ReadEventCounter(SqliteConnection db, SeriesTarget target, DateTime bound, bool inclusive)
     {
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT COALESCE(SUM(counter), 0) FROM events WHERE name = $key AND type = $etype AND occurred_at " +
+        cmd.CommandText = "SELECT COALESCE(SUM(counter), 0) FROM events WHERE " + target.EventWhere + " AND type = $etype AND occurred_at " +
                          (inclusive ? "<= $b" : "< $b") + ";";
-        cmd.Parameters.AddWithValue("$key", key);
-        cmd.Parameters.AddWithValue("$etype", eventType);
+        AddEventParams(cmd, target);
+        cmd.Parameters.AddWithValue("$etype", target.EventType!);
         cmd.Parameters.AddWithValue("$b", bound.ToUniversalTime().ToString("o"));
         return Convert.ToDouble(cmd.ExecuteScalar() ?? 0d);
     }
@@ -518,7 +547,7 @@ public sealed class Store : IDisposable
     }
 
     // ------------------------------------------------------------------
-    // Series-name → (table, column, key, aggregate) resolver
+    // Series-name → target resolver
     // ------------------------------------------------------------------
 
     private const string Sum = "sum";
@@ -526,63 +555,109 @@ public sealed class Store : IDisposable
     private const string Max = "max";
 
     /// <summary>
-    /// Maps a frontend series name to the bucketed table/column that backs it.
-    /// The frontend requests series by <em>bare</em> id (host = display name,
-    /// k8s = workload name, docker = container name, "gpu", "k3s"), but the DB
-    /// keys are prefixed (k8s "namespace:name", docker "hostname:name"); for an
-    /// ambiguous service id this resolver probes the DB for the table that holds
-    /// a row. <paramref name="key"/> is the row name to filter on (null =
-    /// aggregate across all rows). <paramref name="agg"/> is the SQL aggregate
-    /// applied per bucket ("sum"/"avg"/"max"), or null for a single column value.
+    /// The resolved backing of a frontend series name: either a bucketed table
+    /// query (Table/Column/Where/GroupBy/Agg) or a cumulative event query
+    /// (EventWhere/EventType). Frontend ids are bare (host = display name, k8s =
+    /// workload name, docker = container name, "gpu", "k3s"); the resolver maps
+    /// them onto the normalized identity columns directly.
     /// </summary>
-    private bool TryResolveSeries(SqliteConnection db, string name, out string table, out string column, out string? key, out string? agg, out string? eventType)
+    private struct SeriesTarget
     {
-        table = "";
-        column = "";
-        key = null;
-        agg = null;
-        eventType = null;
+        public string Table;
+        public string Column;
+        /// <summary>Identity WHERE fragment ("host = $a AND mount = $b") or "" (no identity filter).</summary>
+        public string Where;
+        /// <summary>Identity parameter names in order of appearance in <see cref="Where"/>.</summary>
+        public string[] ParamNames;
+        /// <summary>Identity parameter values, parallel to <see cref="ParamNames"/>.</summary>
+        public string[] ParamValues;
+        /// <summary>Identity column for the cross-entity GROUP BY, or "" for a single entity.</summary>
+        public string GroupBy;
+        /// <summary>Cross-entity SQL aggregate ("sum"/"avg"/"max"), or null for a plain per-entity value.</summary>
+        public string? Agg;
+        /// <summary>Event identity WHERE fragment (for cumulative event series), or "" for table series.</summary>
+        public string EventWhere;
+        /// <summary>Event type filter (for cumulative event series), or null for table series.</summary>
+        public string? EventType;
+    }
+
+    private static void AddTargetParams(SqliteCommand cmd, SeriesTarget t)
+    {
+        for (var i = 0; i < t.ParamNames.Length; i++)
+        {
+            cmd.Parameters.AddWithValue(t.ParamNames[i], t.ParamValues[i]);
+        }
+    }
+
+    private static void AddEventParams(SqliteCommand cmd, SeriesTarget t)
+    {
+        for (var i = 0; i < t.ParamNames.Length; i++)
+        {
+            cmd.Parameters.AddWithValue(t.ParamNames[i], t.ParamValues[i]);
+        }
+    }
+
+    /// <summary>
+    /// Maps a frontend series name to the table/column/identity that backs it.
+    /// Returns false when the name is unknown. Service-shaped ids (cpu/ram/
+    /// restarts/replicas) are disambiguated by probing the DB on the identity
+    /// columns: k8s workloads first, then docker containers, then host fallback.
+    /// </summary>
+    private bool TryResolveSeries(SqliteConnection db, string name, out SeriesTarget target)
+    {
+        target = default;
 
         // ---- system aggregates (cluster-wide, computed from per-host rows) ----
         if (name == "system:cpu")
         {
             // Cluster CPU % = avg of each host's CPU %.
-            table = "hosts"; column = "cpu_utilization"; agg = Avg; return true;
+            target = TableTarget("hosts", "cpu_utilization", groupBy: "host", agg: Avg);
+            return true;
         }
         if (name == "system:cpuCores")
         {
             // Cluster cores in use = sum of each host's cores.
-            table = "hosts"; column = "cpu_cores"; agg = Sum; return true;
+            target = TableTarget("hosts", "cpu_cores", groupBy: "host", agg: Sum);
+            return true;
         }
         if (name == "system:ram")
         {
             // Cluster RAM (GiB) = sum of each host's used bytes, converted to
             // GiB — the frontend formats it with FMT.gib.
-            table = "hosts"; column = "ram_used_bytes / 1073741824.0"; agg = Sum; return true;
+            target = TableTarget("hosts", "ram_used_bytes / 1073741824.0", groupBy: "host", agg: Sum);
+            return true;
         }
         if (name == "system:gpuUtil")
         {
-            table = "gpus"; column = "utilization"; agg = Max; return true;
+            target = TableTarget("gpus", "utilization", groupBy: "host, gpu", agg: Max);
+            return true;
         }
-        if (name == "system:llamacppTokens")
+        if (name == "system:tokens")
         {
-            table = "tokens"; column = "total_tokens"; key = "llamacpp"; return true;
+            // Total tokens = sum of each supplier's latest cumulative total
+            // (per-supplier bucket MAX, then SUM across suppliers).
+            target = TableTarget("tokens", "total_tokens", groupBy: "name", agg: Sum);
+            return true;
         }
         if (name.StartsWith("system:cpuByHost:", StringComparison.Ordinal))
         {
-            table = "hosts"; column = "cpu_cores"; key = name["system:cpuByHost:".Length..]; return true;
+            target = TableTarget("hosts", "cpu_cores", "host = $a", "$a", name["system:cpuByHost:".Length..]);
+            return true;
         }
         if (name.StartsWith("system:cpuTotalByHost:", StringComparison.Ordinal))
         {
-            table = "hosts"; column = "cpu_total_cores"; key = name["system:cpuTotalByHost:".Length..]; return true;
+            target = TableTarget("hosts", "cpu_total_cores", "host = $a", "$a", name["system:cpuTotalByHost:".Length..]);
+            return true;
         }
         if (name.StartsWith("system:ramByHost:", StringComparison.Ordinal))
         {
-            table = "hosts"; column = "ram_used_bytes"; key = name["system:ramByHost:".Length..]; return true;
+            target = TableTarget("hosts", "ram_used_bytes", "host = $a", "$a", name["system:ramByHost:".Length..]);
+            return true;
         }
         if (name.StartsWith("system:ramTotalByHost:", StringComparison.Ordinal))
         {
-            table = "hosts"; column = "ram_total_bytes"; key = name["system:ramTotalByHost:".Length..]; return true;
+            target = TableTarget("hosts", "ram_total_bytes", "host = $a", "$a", name["system:ramTotalByHost:".Length..]);
+            return true;
         }
 
         // ---- gpu (series names have no host prefix; aggregate across all GPUs) ----
@@ -591,25 +666,33 @@ public sealed class Store : IDisposable
             var metric = name["gpu:".Length..];
             switch (metric)
             {
-                case "util": table = "gpus"; column = "utilization"; agg = Max; return true;
+                case "util":
+                    target = TableTarget("gpus", "utilization", groupBy: "host, gpu", agg: Max);
+                    return true;
                 // The frontend charts VRAM as a percentage (used/total*100), so the
                 // resolver computes it here rather than exposing raw bytes.
-                case "vram": table = "gpus"; column = "vram_used_bytes * 100.0 / NULLIF(vram_total_bytes, 0)"; agg = Max; return true;
-                case "temp": table = "gpus"; column = "temperature"; agg = Max; return true;
-                case "power": table = "gpus"; column = "power_watts"; agg = Max; return true;
+                case "vram":
+                    target = TableTarget("gpus", "vram_used_bytes * 100.0 / NULLIF(vram_total_bytes, 0)", groupBy: "host, gpu", agg: Max);
+                    return true;
+                case "temp":
+                    target = TableTarget("gpus", "temperature", groupBy: "host, gpu", agg: Max);
+                    return true;
+                case "power":
+                    target = TableTarget("gpus", "power_watts", groupBy: "host, gpu", agg: Max);
+                    return true;
             }
         }
 
-        // ---- k3s cluster (not keyed; one row per fetch) ----
+        // ---- k3s cluster (not keyed; one row per tick) ----
         if (name.StartsWith("k3s:", StringComparison.Ordinal))
         {
             var metric = name["k3s:".Length..];
             switch (metric)
             {
-                case "nodes": table = "k3s"; column = "ready_node_count"; return true;
-                case "pods": table = "k3s"; column = "pod_count"; return true;
-                case "etcdSnapshot": table = "k3s"; column = "etcd_snapshot_seconds"; return true;
-                case "certDays": table = "k3s"; column = "cert_days"; return true;
+                case "nodes": target = TableTarget("k3s", "ready_node_count"); return true;
+                case "pods": target = TableTarget("k3s", "pod_count"); return true;
+                case "etcdSnapshot": target = TableTarget("k3s", "etcd_snapshot_seconds"); return true;
+                case "certDays": target = TableTarget("k3s", "cert_days"); return true;
             }
         }
 
@@ -621,54 +704,62 @@ public sealed class Store : IDisposable
             var metric = name[(firstColon + 1)..];
 
             // Per-mount disk series: "<host>:disk<mp>" / "<host>:diskUsed<mp>" /
-            // "<host>:diskTotal<mp>". The disks table is keyed "hostname:mountpath".
+            // "<host>:diskTotal<mp>". The disks table is keyed (host, mount).
             if (metric.StartsWith("disk", StringComparison.Ordinal))
             {
                 var prefix = metric.StartsWith("diskUsed", StringComparison.Ordinal) ? "diskUsed"
                     : metric.StartsWith("diskTotal", StringComparison.Ordinal) ? "diskTotal" : "disk";
                 var mp = metric.Length == prefix.Length ? "/" : metric[(prefix.Length + 1)..];
-                column = prefix == "diskUsed" ? "used_bytes" : prefix == "diskTotal" ? "total_bytes" : "used_bytes * 100.0 / NULLIF(total_bytes, 0)";
-                key = $"{id}:{mp}";
-                table = "disks";
+                var column = prefix == "diskUsed" ? "used_bytes" : prefix == "diskTotal" ? "total_bytes" : "used_bytes * 100.0 / NULLIF(total_bytes, 0)";
+                target = TableTarget("disks", column, "host = $a AND mount = $b", "$a", id, "$b", mp);
                 return true;
             }
 
             // Service-shaped series (k8s + docker). The frontend id is the bare
-            // name; the DB key is prefixed. Disambiguate by probing the DB:
-            // k8s workloads first, then docker containers.
+            // name; disambiguate by probing the DB on the identity columns —
+            // k8s workloads first, then docker containers, then host fallback.
             if (metric is "cpu" or "ram" or "restarts" or "replicas")
             {
                 if (metric == "replicas")
                 {
-                    // k8s only. The k8s key is "namespace:name"; the bare workload
-                    // name is the part after the last colon.
-                    if (K8sKey(db, id, out var k8sKey))
+                    // k8s only.
+                    if (K8sExists(db, id))
                     {
-                        table = "\"kubernetes-services\""; column = "replicas_ready"; key = k8sKey; return true;
+                        target = TableTarget("\"kubernetes-services\"", "replicas_ready", "workload = $a", "$a", id);
+                        return true;
                     }
                     return false;
                 }
 
-                // cpu / ram / restarts: prefer k8s, then docker.
-                if (K8sKey(db, id, out var sk))
+                // cpu / ram / restarts: prefer k8s, then docker, then host.
+                if (K8sExists(db, id))
                 {
-                    table = "\"kubernetes-services\"";
-                    column = metric == "cpu" ? "cpu_utilization" : metric == "ram" ? "ram_utilization" : "restarts_total";
-                    key = sk;
+                    if (metric == "restarts")
+                    {
+                        // k8s restarts are not stored; the series is the
+                        // cumulative sum of 'restart' events for this workload.
+                        target = EventTarget("kind = 'k8s' AND entity = $a", new[] { "$a", id }, "restart");
+                        return true;
+                    }
+                    target = TableTarget("\"kubernetes-services\"",
+                        metric == "cpu" ? "cpu_utilization" : "ram_utilization",
+                        "workload = $a", "$a", id);
                     return true;
                 }
-                if (DockerKey(db, id, out var dk))
+                if (DockerExists(db, id))
                 {
-                    key = dk;
                     if (metric == "restarts")
                     {
                         // Docker restarts are not stored; the series is the
                         // cumulative sum of 'recreate' events for this container.
-                        table = "events"; column = "counter"; eventType = "recreate";
+                        var (eWhere, eParams) = DockerEventWhere(id);
+                        target = EventTarget(eWhere, eParams, "recreate");
                         return true;
                     }
-                    table = "\"docker-compose-services\"";
-                    column = metric == "cpu" ? "cpu_utilization" : "ram_utilization";
+                    var (dWhere, dParams) = DockerTarget(id);
+                    target = TableTarget("\"docker-compose-services\"",
+                        metric == "cpu" ? "cpu_utilization" : "ram_utilization",
+                        dWhere, dParams);
                     return true;
                 }
                 // restarts is service-only — no host fallback.
@@ -683,9 +774,9 @@ public sealed class Store : IDisposable
             // service (above) and the metric is a bare cpu/ram.
             if (metric == "cpu" || metric == "ram")
             {
-                table = "hosts";
-                column = metric == "cpu" ? "cpu_utilization" : "ram_used_bytes * 100.0 / NULLIF(ram_total_bytes, 0)";
-                key = id;
+                target = TableTarget("hosts",
+                    metric == "cpu" ? "cpu_utilization" : "ram_used_bytes * 100.0 / NULLIF(ram_total_bytes, 0)",
+                    "host = $a", "$a", id);
                 return true;
             }
         }
@@ -693,125 +784,201 @@ public sealed class Store : IDisposable
         return false;
     }
 
-    /// <summary>
-    /// Resolves a bare k8s workload name to the DB key "namespace:name" (the part
-    /// after the last colon is the workload name). Returns false when no such row
-    /// exists. Workload names are assumed unique across namespaces.
-    /// </summary>
-    private static bool K8sKey(SqliteConnection db, string bareName, out string key)
+    // ---- target builders ----
+
+    private static SeriesTarget TableTarget(string table, string column, string where = "", params string[] kv)
     {
-        key = "";
-        using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT name FROM \"kubernetes-services\" WHERE name LIKE $p ESCAPE '\\' LIMIT 1;";
-        cmd.Parameters.AddWithValue("$p", $"%:{EscapeLike(bareName)}");
-        if (cmd.ExecuteScalar() is string s)
+        var names = new string[kv.Length / 2];
+        var values = new string[kv.Length / 2];
+        for (var i = 0; i < kv.Length; i += 2)
         {
-            key = s;
-            return true;
+            names[i / 2] = kv[i];
+            values[i / 2] = kv[i + 1];
         }
-        return false;
+        return new SeriesTarget
+        {
+            Table = table,
+            Column = column,
+            Where = where,
+            ParamNames = names,
+            ParamValues = values,
+            GroupBy = "",
+            Agg = null,
+            EventWhere = "",
+            EventType = null,
+        };
+    }
+
+    private static SeriesTarget TableTarget(string table, string column, string groupBy, string agg)
+    {
+        return new SeriesTarget
+        {
+            Table = table,
+            Column = column,
+            Where = "",
+            ParamNames = System.Array.Empty<string>(),
+            ParamValues = System.Array.Empty<string>(),
+            GroupBy = groupBy,
+            Agg = agg,
+            EventWhere = "",
+            EventType = null,
+        };
+    }
+
+    private static SeriesTarget EventTarget(string where, string[] kv, string eventType)
+    {
+        var names = new string[kv.Length / 2];
+        var values = new string[kv.Length / 2];
+        for (var i = 0; i < kv.Length; i += 2)
+        {
+            names[i / 2] = kv[i];
+            values[i / 2] = kv[i + 1];
+        }
+        return new SeriesTarget
+        {
+            Table = "",
+            Column = "",
+            Where = "",
+            ParamNames = names,
+            ParamValues = values,
+            GroupBy = "",
+            Agg = null,
+            EventWhere = where,
+            EventType = eventType,
+        };
+    }
+
+    // ---- identity lookups (probe the DB for the table that holds an id) ----
+
+    /// <summary>
+    /// True when a k8s workload with the given bare name exists. Exact match on
+    /// the workload identity column (no LIKE/escape). Workload names are assumed
+    /// unique across namespaces (the frontend id is the bare name).
+    /// </summary>
+    private static bool K8sExists(SqliteConnection db, string bareName)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM \"kubernetes-services\" WHERE workload = $p LIMIT 1;";
+        cmd.Parameters.AddWithValue("$p", bareName);
+        return cmd.ExecuteScalar() is not null;
     }
 
     /// <summary>
-    /// Resolves a docker service id to the DB key "hostname:name". The id is the
-    /// bare container name when unique, or "instance+name" when the same name runs
-    /// on more than one host. The latter maps to the exact key "instance:name";
-    /// the former is found by suffix probe. Returns false when no such row exists.
+    /// True when a docker container with the given id exists. The id is the bare
+    /// container name when unique, or "instance+name" when the same name runs on
+    /// more than one host. Exact match on the identity columns.
     /// </summary>
-    private static bool DockerKey(SqliteConnection db, string id, out string key)
+    private static bool DockerExists(SqliteConnection db, string id)
     {
-        key = "";
+        using var cmd = db.CreateCommand();
         var plus = id.IndexOf('+');
         if (plus > 0)
         {
-            // Disambiguated: "instance+name" → exact key "instance:name".
-            var exact = $"{id[..plus]}:{id[(plus + 1)..]}";
-            using var cmd = db.CreateCommand();
-            cmd.CommandText = "SELECT name FROM \"docker-compose-services\" WHERE name = $p LIMIT 1;";
-            cmd.Parameters.AddWithValue("$p", exact);
-            if (cmd.ExecuteScalar() is string s)
-            {
-                key = s;
-                return true;
-            }
-            return false;
+            cmd.CommandText = "SELECT 1 FROM \"docker-compose-services\" WHERE host = $a AND container = $b LIMIT 1;";
+            cmd.Parameters.AddWithValue("$a", id[..plus]);
+            cmd.Parameters.AddWithValue("$b", id[(plus + 1)..]);
         }
-
-        // Unique name: find the single row whose key ends with ":name".
-        using var probe = db.CreateCommand();
-        probe.CommandText = "SELECT name FROM \"docker-compose-services\" WHERE name LIKE $p ESCAPE '\\' LIMIT 1;";
-        probe.Parameters.AddWithValue("$p", $"%:{EscapeLike(id)}");
-        if (probe.ExecuteScalar() is string hit)
+        else
         {
-            key = hit;
-            return true;
+            cmd.CommandText = "SELECT 1 FROM \"docker-compose-services\" WHERE container = $p LIMIT 1;";
+            cmd.Parameters.AddWithValue("$p", id);
         }
-        return false;
+        return cmd.ExecuteScalar() is not null;
     }
 
-    private static string EscapeLike(string s) => s.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+    /// <summary>
+    /// The WHERE clause + interleaved (name, value) kv pairs selecting a docker
+    /// service id's rows. The id is the bare container name when unique, or
+    /// "instance+name" when disambiguated by host.
+    /// </summary>
+    private static (string where, string[] kv) DockerTarget(string id)
+    {
+        var plus = id.IndexOf('+');
+        if (plus > 0)
+        {
+            // Disambiguated: "instance+name" → exact (host, container).
+            return ("host = $a AND container = $b", new[] { "$a", id[..plus], "$b", id[(plus + 1)..] });
+        }
+        return ("container = $a", new[] { "$a", id });
+    }
+
+    /// <summary>
+    /// The events-table identity WHERE for a docker service id (parallel to
+    /// <see cref="DockerTarget"/>). Returns interleaved (name, value) kv pairs.
+    /// </summary>
+    private static (string where, string[] kv) DockerEventWhere(string id)
+    {
+        var plus = id.IndexOf('+');
+        if (plus > 0)
+        {
+            return ("kind = 'docker' AND entity = $a AND host = $b", new[] { "$a", id[(plus + 1)..], "$b", id[..plus] });
+        }
+        return ("kind = 'docker' AND entity = $a", new[] { "$a", id });
+    }
 
     private static string AggExpr(string column, string? agg) => agg is null ? column : $"{agg}({column})";
+
+    private static string diskKey(string a, string b) => a + ":" + b;
 
     // ---- row readers ----
 
     /// <summary>Box a nullable value for a parameter: the value, or DBNull.</summary>
     private static object Val<T>(T? v) where T : struct => v.HasValue ? (object)v.Value : DBNull.Value;
 
-    private static string? ReadName(SqliteDataReader r, int i) => r.IsDBNull(i) ? null : r.GetString(i);
     private static DateTime ParseTs(SqliteDataReader r, int i) => DateTime.Parse(r.GetString(i), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind);
     private static double? ReadD(SqliteDataReader r, int i) => r.IsDBNull(i) ? null : r.GetDouble(i);
     private static int? ReadI(SqliteDataReader r, int i) => r.IsDBNull(i) ? null : r.GetInt32(i);
 
     private static HostRow ReadHostRow(SqliteDataReader r) => new()
     {
-        Name = r.GetString(0),
+        Host = r.GetString(0),
         FetchedAt = ParseTs(r, 1),
         CpuUtilization = ReadD(r, 2),
         CpuCores = ReadD(r, 3),
         CpuTotalCores = ReadD(r, 4),
         RamTotalBytes = ReadD(r, 5),
         RamUsedBytes = ReadD(r, 6),
-        DiskTotalBytes = ReadD(r, 7),
-        DiskUsedBytes = ReadD(r, 8),
     };
 
     private static DiskRow ReadDiskRow(SqliteDataReader r) => new()
     {
-        Name = r.GetString(0),
-        FetchedAt = ParseTs(r, 1),
-        TotalBytes = ReadD(r, 2),
-        UsedBytes = ReadD(r, 3),
+        Host = r.GetString(0),
+        Mount = r.GetString(1),
+        FetchedAt = ParseTs(r, 2),
+        TotalBytes = ReadD(r, 3),
+        UsedBytes = ReadD(r, 4),
     };
 
     private static DockerServiceRow ReadDockerRow(SqliteDataReader r) => new()
     {
-        Name = r.GetString(0),
-        FetchedAt = ParseTs(r, 1),
-        CpuUtilization = ReadD(r, 2),
-        RamUtilization = ReadD(r, 3),
+        Host = r.GetString(0),
+        Container = r.GetString(1),
+        FetchedAt = ParseTs(r, 2),
+        CpuUtilization = ReadD(r, 3),
+        RamUtilization = ReadD(r, 4),
     };
 
     private static K8sServiceRow ReadK8sRow(SqliteDataReader r) => new()
     {
-        Name = r.GetString(0),
-        FetchedAt = ParseTs(r, 1),
-        ReplicasDesired = ReadI(r, 2),
-        ReplicasReady = ReadI(r, 3),
-        CpuUtilization = ReadD(r, 4),
-        RamUtilization = ReadD(r, 5),
-        RestartsTotal = ReadD(r, 6),
+        Namespace = r.GetString(0),
+        Workload = r.GetString(1),
+        FetchedAt = ParseTs(r, 2),
+        ReplicasDesired = ReadI(r, 3),
+        ReplicasReady = ReadI(r, 4),
+        CpuUtilization = ReadD(r, 5),
+        RamUtilization = ReadD(r, 6),
     };
 
     private static GpuRow ReadGpuRow(SqliteDataReader r) => new()
     {
-        Name = r.GetString(0),
-        FetchedAt = ParseTs(r, 1),
-        Utilization = ReadD(r, 2),
-        VramTotalBytes = ReadD(r, 3),
-        VramUsedBytes = ReadD(r, 4),
-        Temperature = ReadD(r, 5),
-        PowerWatts = ReadD(r, 6),
+        Host = r.GetString(0),
+        Gpu = r.GetString(1),
+        FetchedAt = ParseTs(r, 2),
+        Utilization = ReadD(r, 3),
+        VramTotalBytes = ReadD(r, 4),
+        VramUsedBytes = ReadD(r, 5),
+        Temperature = ReadD(r, 6),
+        PowerWatts = ReadD(r, 7),
     };
 
     private static TokenRow ReadTokenRow(SqliteDataReader r) => new()
@@ -836,7 +1003,11 @@ public sealed class Store : IDisposable
     }
 }
 
-/// <summary>The latest bucketed row per name from every table, plus recent events.</summary>
+/// <summary>
+/// The latest bucketed row per identity from every table, plus recent events.
+/// Dictionary keys are "a:b" identity strings (host:mount, host:container,
+/// namespace:workload, host:gpu).
+/// </summary>
 public sealed class LatestData
 {
     public Dictionary<string, HostRow> Hosts { get; set; } = new();

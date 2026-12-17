@@ -1,16 +1,18 @@
 namespace AblStatus.DataAccess.Models;
 
-// Row POCOs for the wide-table schema. Every table except `k3s` is keyed by
-// `name` (a free-form string chosen by the collector); every table stores one
-// row per tick at `fetched_at` (the tick time) and is pruned after the
-// retention window. Historical series bucket the ticks into 5-minute windows
-// and average them at read time (counters take the last value). `events` is
-// append-only.
+// Row POCOs for the wide-table schema. Every table stores one row per tick at
+// `fetched_at` (the tick time) and is pruned after the retention window.
+// Historical series bucket the ticks into 5-minute windows at read time
+// (gauges averaged, cumulative counters take the last value). Identity is
+// normalized into columns (host / namespace+workload / host+container) rather
+// than packed into a single string key. `events` is append-only and holds the
+// discrete changes (restarts, recreates, scales, host/k3s node changes);
+// counter cells and series are running SUMs over events.
 
-/// <summary>One bucketed row in the hosts table (key: hostname).</summary>
+/// <summary>One bucketed row in the hosts table (identity: host).</summary>
 public class HostRow
 {
-    public string Name { get; set; } = "";
+    public string Host { get; set; } = "";
     public DateTime FetchedAt { get; set; }
     public double? CpuUtilization { get; set; }
     /// <summary>Cores in use (sum of non-idle rate). "system:cpuByHost:&lt;host&gt;".</summary>
@@ -19,48 +21,51 @@ public class HostRow
     public double? CpuTotalCores { get; set; }
     public double? RamTotalBytes { get; set; }
     public double? RamUsedBytes { get; set; }
-    public double? DiskTotalBytes { get; set; }
-    public double? DiskUsedBytes { get; set; }
 }
 
-/// <summary>One bucketed row in the disks table (key: "hostname:mountpath").</summary>
+/// <summary>One bucketed row in the disks table (identity: host + mount).</summary>
 public class DiskRow
 {
-    public string Name { get; set; } = "";
+    public string Host { get; set; } = "";
+    public string Mount { get; set; } = "";
     public DateTime FetchedAt { get; set; }
     public double? TotalBytes { get; set; }
     public double? UsedBytes { get; set; }
 }
 
 /// <summary>
-/// One tick row in the docker-compose-services table (key: "instance:service
-/// name" — instance is the raw cAdvisor instance).
+/// One tick row in the docker-compose-services table (identity: host +
+/// container — host is the raw cAdvisor instance).
 /// </summary>
 public class DockerServiceRow
 {
-    public string Name { get; set; } = "";
+    public string Host { get; set; } = "";
+    public string Container { get; set; } = "";
     public DateTime FetchedAt { get; set; }
     public double? CpuUtilization { get; set; }
     public double? RamUtilization { get; set; }
 }
 
-/// <summary>One bucketed row in the kubernetes-services table (key: "namespace:workload name").</summary>
+/// <summary>
+/// One bucketed row in the kubernetes-services table (identity: namespace +
+/// workload name).
+/// </summary>
 public class K8sServiceRow
 {
-    public string Name { get; set; } = "";
+    public string Namespace { get; set; } = "";
+    public string Workload { get; set; } = "";
     public DateTime FetchedAt { get; set; }
     public int? ReplicasDesired { get; set; }
     public int? ReplicasReady { get; set; }
     public double? CpuUtilization { get; set; }
     public double? RamUtilization { get; set; }
-    /// <summary>Cumulative restart count (running value, not a delta).</summary>
-    public double? RestartsTotal { get; set; }
 }
 
-/// <summary>One bucketed row in the gpus table (key: "hostname:gpu name").</summary>
+/// <summary>One bucketed row in the gpus table (identity: host + gpu).</summary>
 public class GpuRow
 {
-    public string Name { get; set; } = "";
+    public string Host { get; set; } = "";
+    public string Gpu { get; set; } = "";
     public DateTime FetchedAt { get; set; }
     public double? Utilization { get; set; }
     public double? VramTotalBytes { get; set; }
@@ -69,14 +74,18 @@ public class GpuRow
     public double? PowerWatts { get; set; }
 }
 
-/// <summary>One bucketed row in the tokens table (key: hardcoded "llamacpp").</summary>
+/// <summary>
+/// One bucketed row in the tokens table (identity: name — the supplier's
+/// container name, e.g. "llama-server"). One row per tick per supplier; the
+/// overview sums each supplier's latest total.
+/// </summary>
 public class TokenRow
 {
     public string Name { get; set; } = "";
     public DateTime FetchedAt { get; set; }
     /// <summary>Restart-safe cumulative total (only ever increases).</summary>
     public double? TotalTokens { get; set; }
-    /// <summary>Raw value reported by llamacpp this fetch.</summary>
+    /// <summary>Raw value reported by the supplier this fetch.</summary>
     public double? ReportedTokens { get; set; }
 }
 
@@ -97,12 +106,18 @@ public class K3sRow
 }
 
 /// <summary>
-/// One event (append-only; PK = name + occurred_at + type).
-/// counter: restart/recreate = 1; scale = new targeted pod count; host-restart = 1.
+/// One event (append-only; PK = entity + kind + host + occurred_at + type).
+/// counter: restart/recreate = delta count; scale = new targeted count
+/// (k8s spec / k3s node count); host-restart = 1.
 /// </summary>
 public class EventRow
 {
-    public string Name { get; set; } = "";
+    /// <summary>Identity of the changed entity (host / workload / container / "k3s").</summary>
+    public string Entity { get; set; } = "";
+    /// <summary>'host' | 'k8s' | 'docker' | 'k3s'.</summary>
+    public string Kind { get; set; } = "";
+    /// <summary>Host name for docker events; null otherwise.</summary>
+    public string? Host { get; set; }
     public DateTime OccurredAt { get; set; }
     /// <summary>'restart' | 'recreate' | 'scale' | 'host-restart'.</summary>
     public string Type { get; set; } = "";

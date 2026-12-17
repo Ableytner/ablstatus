@@ -149,21 +149,15 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             var ramUsed = Val(hostRamUsed, r => r.Labels.GetValueOrDefault("instance") == host);
             var boot = Val(hostBoot, r => r.Labels.GetValueOrDefault("instance") == host);
 
-            // Aggregate (root "/") disk for the hosts row.
-            var dRootTotal = Val(hostDiskTotal, r => r.Labels.GetValueOrDefault("instance") == host && r.Labels.GetValueOrDefault("mountpoint") == "/");
-            var dRootUsed = Val(hostDiskUsed, r => r.Labels.GetValueOrDefault("instance") == host && r.Labels.GetValueOrDefault("mountpoint") == "/");
-
             data.Hosts.Add(new HostRow
             {
-                Name = id,
+                Host = id,
                 FetchedAt = now,
                 CpuUtilization = cpu,
                 CpuCores = cpuCores,
                 CpuTotalCores = cpuTotal,
                 RamTotalBytes = ramTotal,
                 RamUsedBytes = ramUsed,
-                DiskTotalBytes = dRootTotal,
-                DiskUsedBytes = dRootUsed,
             });
 
             // Host-restart detection: the boot time falls after the previous row's
@@ -173,7 +167,7 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             if (boot is { } b && prev.Hosts.TryGetValue(id, out var pHost)
                 && pHost.FetchedAt > DateTime.MinValue && b > ToEpochSeconds(pHost.FetchedAt))
             {
-                data.Events.Add(new EventRow { Name = id, OccurredAt = now, Type = "host-restart", Counter = 1 });
+                data.Events.Add(new EventRow { Kind = "host", Entity = id, OccurredAt = now, Type = "host-restart", Counter = 1 });
             }
         }
 
@@ -199,7 +193,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                 var dUsed = Val(hostDiskUsed, r => r.Labels.GetValueOrDefault("instance") == host && r.Labels.GetValueOrDefault("mountpoint") == mp);
                 data.Disks.Add(new DiskRow
                 {
-                    Name = key,
+                    Host = id,
+                    Mount = mp!,
                     FetchedAt = now,
                     TotalBytes = dTotal,
                     UsedBytes = dUsed,
@@ -286,34 +281,37 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
             data.K8sServices.Add(new K8sServiceRow
             {
-                Name = key,
+                Namespace = ns,
+                Workload = name,
                 FetchedAt = now,
                 ReplicasDesired = (int)spec,
                 ReplicasReady = (int)avail,
                 CpuUtilization = cpu,
                 RamUtilization = ram,
-                RestartsTotal = restarts,
             });
 
-            // k8s pod restart: cumulative restarts increased since the previous row.
-            // One event with counter = the delta, so SUM(counter) over restart
-            // events equals the cumulative restarts_total.
             prev.K8sServices.TryGetValue(key, out var pK8s);
-            if (restarts > 0 && pK8s?.RestartsTotal is { } pRestarts && restarts > pRestarts)
+
+            // k8s pod restart: the Prometheus cumulative (restarts) has grown past
+            // the running SUM of restart events (the durable baseline). One event
+            // with counter = the delta, so SUM(counter) over restart events equals
+            // the true cumulative restarts_total.
+            var prevRestarts = _store.ReadRestartCounter(name);
+            if (restarts > prevRestarts)
             {
-                data.Events.Add(new EventRow { Name = key, OccurredAt = now, Type = "restart", Counter = (int)(restarts - pRestarts) });
+                data.Events.Add(new EventRow { Kind = "k8s", Entity = name, OccurredAt = now, Type = "restart", Counter = (int)(restarts - prevRestarts) });
             }
 
             // k8s scale (bidirectional): current spec differs from the baseline
             // (last scale event's counter, or the first-seen spec).
-            var baseline = _store.ReadLastScaleCounter(key);
+            var baseline = _store.ReadLastScaleCounter(name);
             if (baseline is null)
             {
                 baseline = pK8s?.ReplicasDesired;
             }
             if (baseline is { } b && (int)spec != b)
             {
-                data.Events.Add(new EventRow { Name = key, OccurredAt = now, Type = "scale", Counter = (int)spec });
+                data.Events.Add(new EventRow { Kind = "k8s", Entity = name, OccurredAt = now, Type = "scale", Counter = (int)spec });
             }
         }
 
@@ -334,7 +332,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                 ?? "unknown";
             data.Gpus.Add(new GpuRow
             {
-                Name = $"{HostDisplayName(gpuInst)}:gpu",
+                Host = HostDisplayName(gpuInst),
+                Gpu = "gpu",
                 FetchedAt = now,
                 Utilization = gUtil,
                 VramTotalBytes = gTotal,
@@ -365,6 +364,14 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                 EtcdSnapshotSeconds = etcdV,
                 CertDays = certDays,
             };
+
+            // k3s node-scale: the node count changed since the previous tick.
+            // Stored for future use only — the reader applies no grace/status
+            // change from it.
+            if (prev.K3s?.NodeCount is { } pNodes && pNodes != nodesTotal)
+            {
+                data.Events.Add(new EventRow { Kind = "k3s", Entity = "k3s", OccurredAt = now, Type = "scale", Counter = nodesTotal });
+            }
         }
 
         // ---- docker containers (one row per hostname:service name) ----
@@ -410,7 +417,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
             data.DockerServices.Add(new DockerServiceRow
             {
-                Name = key,
+                Host = inst,
+                Container = n,
                 FetchedAt = now,
                 CpuUtilization = cpu,
                 RamUtilization = ram,
@@ -421,20 +429,23 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             if (startTime is { } st && prev.DockerServices.TryGetValue(key, out var pDocker)
                 && pDocker.FetchedAt > DateTime.MinValue && st > ToEpochSeconds(pDocker.FetchedAt))
             {
-                data.Events.Add(new EventRow { Name = key, OccurredAt = now, Type = "recreate", Counter = 1 });
+                data.Events.Add(new EventRow { Kind = "docker", Entity = n, Host = inst, OccurredAt = now, Type = "recreate", Counter = 1 });
             }
         }
 
-        // ---- tokens (restart-safe cumulative total, key "llamacpp") ----
-        // The Prometheus value is a counter that resets to ~0 when the llamacpp
+        // ---- tokens (restart-safe cumulative total, key = supplier name) ----
+        // The Prometheus value is a counter that resets to ~0 when the supplier
         // process restarts. We accumulate it into a lifetime total by adding the
         // per-tick delta; on a detected reset (reported dropped below the previous
-        // reported value) we add the new counter value in full instead.
-        var llamacppTokensVal = Val(llamacppTokens, _ => true);
-        if (llamacppTokensVal.HasValue)
+        // reported value) we add the new counter value in full instead. The name
+        // column is the supplier's container name ("llama-server"); the schema
+        // supports a future second supplier as another row.
+        const string TokenName = "llama-server";
+        var tokenVal = Val(llamacppTokens, _ => true);
+        if (tokenVal.HasValue)
         {
-            var prevRow = prev.Tokens.TryGetValue("llamacpp", out var pTok) ? pTok : null;
-            var reported = llamacppTokensVal.Value;
+            var prevRow = prev.Tokens.TryGetValue(TokenName, out var pTok) ? pTok : null;
+            var reported = tokenVal.Value;
             double totalNow;
             if (prevRow is null || prevRow.TotalTokens is null)
             {
@@ -448,7 +459,7 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             }
             data.Tokens.Add(new TokenRow
             {
-                Name = "llamacpp",
+                Name = TokenName,
                 FetchedAt = now,
                 TotalTokens = totalNow,
                 ReportedTokens = reported,

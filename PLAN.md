@@ -300,12 +300,13 @@ filter, it:
 2. **Buckets the ticks into 5-minute windows at read time** (a `strftime`
    floor on `fetched_at`) and aggregates per bucket:
    - **gauges** → `AVG` across the ticks in the window (a true average);
-   - **cumulative counters** (`restarts_total`, `total_tokens`,
-     `reported_tokens`) → `MAX` (the window's last value — averaging a running
+   - **cumulative counters** (`total_tokens`, `reported_tokens`) → `MAX` (the window's last value — averaging a running
      total is meaningless).
    - **cross-entity series** (`system:*`, `gpu:*`) → per-entity bucket value
      first, then the cross-entity aggregate (`sum`/`avg`/`max`) over those, so a
-     SUM is not multiplied by the tick count.
+     SUM is not multiplied by the tick count. The innermost subquery aliases the
+     column as `col`; the middle layer must aggregate `col` (not the raw column
+     name, which is out of scope there) — e.g. `AVG(col)`, `MAX(col)`.
    - **k3s** (un-keyed, no `name` column) → the bucket aggregate over its ticks.
 3. Emits one point per 5-min bucket (so the controller's `Downsample` is a
    no-op for the default 5m step).
