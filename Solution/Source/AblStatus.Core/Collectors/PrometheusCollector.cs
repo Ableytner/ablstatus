@@ -56,6 +56,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var podInfoQ = QueryAsync("kube_pod_info", ct);
         var k8sCpuQ = QueryAsync(K8sCpuByWorkload(), ct);
         var k8sRamQ = QueryAsync(K8sRamByWorkload(), ct);
+        var k8sFsReadsQ = QueryAsync(K8sFsReadsByWorkload(), ct);
+        var k8sFsWritesQ = QueryAsync(K8sFsWritesByWorkload(), ct);
 
         var gpuUtilQ = QueryAsync("amd_gpu_gfx_activity", ct);
         var gpuVramUsedQ = QueryAsync("amd_gpu_used_vram", ct);
@@ -73,6 +75,11 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
         var contCpuQ = QueryAsync("sum by (instance, name) (rate(container_cpu_usage_seconds_total{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}[5m]))", ct);
         var contRamQ = QueryAsync("container_memory_working_set_bytes{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}", ct);
+        // Per-container rootfs/writable-layer disk I/O throughput (bytes/sec). The
+        // 5m rate window is the shortest that stays stable at the homelab's 30s
+        // cAdvisor scrape interval (a 30s window only spans 1-2 samples).
+        var contFsReadsQ = QueryAsync("sum by (instance, name) (rate(container_fs_reads_bytes_total{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}[5m]))", ct);
+        var contFsWritesQ = QueryAsync("sum by (instance, name) (rate(container_fs_writes_bytes_total{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}[5m]))", ct);
         // Start-time gauge: jumps whenever a container restarts. cAdvisor exposes no
         // restart counter for docker, so recreates are detected as start-time changes
         // between ticks (the durable baseline lives in the previous row's fetched_at).
@@ -86,12 +93,12 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
         await Task.WhenAll(
             hostsQ, hostCpuQ, hostRamQ, hostDiskQ, hostCpuCoresQ, hostCpuTotalQ, hostRamTotalQ, hostRamUsedQ, hostDiskTotalQ, hostDiskUsedQ, hostBootQ,
-            depSpecQ, depAvailQ, stsSpecQ, stsAvailQ, depRestartsQ, podInfoQ, k8sCpuQ, k8sRamQ,
+            depSpecQ, depAvailQ, stsSpecQ, stsAvailQ, depRestartsQ, podInfoQ, k8sCpuQ, k8sRamQ, k8sFsReadsQ, k8sFsWritesQ,
             gpuUtilQ, gpuVramUsedQ, gpuVramTotalQ, gpuTempQ, gpuPowerQ,
             etcdQ, certsQ, nodesQ,
             livePodsQ,
             llamacppTokensQ,
-            contCpuQ, contRamQ, contStartQ,
+            contCpuQ, contRamQ, contStartQ, contFsReadsQ, contFsWritesQ,
             contHealthQ, podHealthQ);
 
         // All tasks are complete here, so these awaits return synchronously.
@@ -114,6 +121,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var podInfo = await podInfoQ;
         var k8sCpu = await k8sCpuQ;
         var k8sRam = await k8sRamQ;
+        var k8sFsReads = await k8sFsReadsQ;
+        var k8sFsWrites = await k8sFsWritesQ;
         var gpuUtil = await gpuUtilQ;
         var gpuVramUsed = await gpuVramUsedQ;
         var gpuVramTotal = await gpuVramTotalQ;
@@ -127,6 +136,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var contCpu = await contCpuQ;
         var contRam = await contRamQ;
         var contStart = await contStartQ;
+        var contFsReads = await contFsReadsQ;
+        var contFsWrites = await contFsWritesQ;
         var contHealth = await contHealthQ;
         var podHealth = await podHealthQ;
 
@@ -255,6 +266,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
         var k8sCpuByDep = WorkloadToDep(k8sCpu);
         var k8sRamByDep = WorkloadToDep(k8sRam);
+        var k8sFsReadsByDep = WorkloadToDep(k8sFsReads);
+        var k8sFsWritesByDep = WorkloadToDep(k8sFsWrites);
 
         var workloadKeys = new List<(string ns, string name, string kind)>();
         var seenWorkloads = new HashSet<(string, string)>();
@@ -290,6 +303,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             var restarts = podsByDep.GetValueOrDefault((ns, name));
             var cpu = k8sCpuByDep.GetValueOrDefault((ns, name));
             var ram = k8sRamByDep.GetValueOrDefault((ns, name));
+            var fsReads = k8sFsReadsByDep.GetValueOrDefault((ns, name));
+            var fsWrites = k8sFsWritesByDep.GetValueOrDefault((ns, name));
 
             data.K8sServices.Add(new K8sServiceRow
             {
@@ -300,6 +315,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                 ReplicasReady = (int)avail,
                 CpuUtilization = cpu,
                 RamUtilization = ram,
+                FsReadBytes = fsReads,
+                FsWriteBytes = fsWrites,
             });
 
             prev.K8sServices.TryGetValue(key, out var pK8s);
@@ -426,6 +443,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             var cpu = Val(contCpu, r => r.Labels.GetValueOrDefault("name") == n && r.Labels.GetValueOrDefault("instance") == inst);
             var ram = Val(contRam, r => r.Labels.GetValueOrDefault("name") == n && r.Labels.GetValueOrDefault("instance") == inst);
             var startTime = Val(contStart, r => r.Labels.GetValueOrDefault("name") == n && r.Labels.GetValueOrDefault("instance") == inst);
+            var fsReads = Val(contFsReads, r => r.Labels.GetValueOrDefault("name") == n && r.Labels.GetValueOrDefault("instance") == inst);
+            var fsWrites = Val(contFsWrites, r => r.Labels.GetValueOrDefault("name") == n && r.Labels.GetValueOrDefault("instance") == inst);
 
             data.DockerServices.Add(new DockerServiceRow
             {
@@ -434,6 +453,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                 FetchedAt = now,
                 CpuUtilization = cpu,
                 RamUtilization = ram,
+                FsReadBytes = fsReads,
+                FsWriteBytes = fsWrites,
             });
 
             // docker recreate: the container start time falls between the previous
@@ -586,6 +607,16 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
     private static string K8sRamByWorkload() =>
         "sum by (namespace, created_by_name, created_by_kind) ("
         + K8sWorkloadUid("container_memory_working_set_bytes{job=\"kubelet-cadvisor\", id=~\".*pod[0-9a-f_]{36}.slice$\"}")
+        + " * on(uid) group_left(namespace, created_by_name, created_by_kind) kube_pod_info)";
+
+    private static string K8sFsReadsByWorkload() =>
+        "sum by (namespace, created_by_name, created_by_kind) ("
+        + K8sWorkloadUid("rate(container_fs_reads_bytes_total{job=\"kubelet-cadvisor\", id=~\".*pod[0-9a-f_]{36}.slice$\"}[5m])")
+        + " * on(uid) group_left(namespace, created_by_name, created_by_kind) kube_pod_info)";
+
+    private static string K8sFsWritesByWorkload() =>
+        "sum by (namespace, created_by_name, created_by_kind) ("
+        + K8sWorkloadUid("rate(container_fs_writes_bytes_total{job=\"kubelet-cadvisor\", id=~\".*pod[0-9a-f_]{36}.slice$\"}[5m])")
         + " * on(uid) group_left(namespace, created_by_name, created_by_kind) kube_pod_info)";
 
     private static string DeploymentFromReplicaSet(string rs)

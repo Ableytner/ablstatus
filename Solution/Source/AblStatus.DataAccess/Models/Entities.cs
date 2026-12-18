@@ -44,6 +44,8 @@ public class DockerServiceRow
     public DateTime FetchedAt { get; set; }
     public double? CpuUtilization { get; set; }
     public double? RamUtilization { get; set; }
+    public double? FsReadBytes { get; set; }
+    public double? FsWriteBytes { get; set; }
 }
 
 /// <summary>
@@ -59,6 +61,8 @@ public class K8sServiceRow
     public int? ReplicasReady { get; set; }
     public double? CpuUtilization { get; set; }
     public double? RamUtilization { get; set; }
+    public double? FsReadBytes { get; set; }
+    public double? FsWriteBytes { get; set; }
 }
 
 /// <summary>One bucketed row in the gpus table (identity: host + gpu).</summary>

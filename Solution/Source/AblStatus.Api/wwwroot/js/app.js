@@ -143,6 +143,7 @@
   // Groups whose overview table shows only a fixed set of columns.
   const GROUP_COLUMNS = {
     hosts: ["cpu", "ram", "disk"],
+    kubernetes: ["replicas", "cpu", "ram", "restarts"],
     containers: ["cpu", "ram", "restarts"],
     gpu: ["util", "vram", "temp", "power"],
     k3s: ["nodes", "pods"],

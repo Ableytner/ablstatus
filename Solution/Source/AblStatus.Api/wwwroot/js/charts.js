@@ -540,6 +540,7 @@
       case "d":     return v.toFixed(0) + " d";
       case "reqs":  return v.toFixed(1) + " /s";
       case "bytes": return fmtBytes(v);
+      case "bps":   return fmtBytes(v) + "/s";
       case "gib":   return v.toFixed(1) + " GiB";
       case "kwh":   return v.toFixed(2) + " kWh";
       case "cores": return (Math.abs(v) < 0.01 ? v.toFixed(3) : v.toFixed(2)) + " cores";
@@ -570,6 +571,7 @@
       case "d":     return "d";
       case "reqs":  return "/s";
       case "bytes": return "B";
+      case "bps":   return "/s";
       case "gib":   return "GiB";
       case "kwh":   return "kWh";
       case "cores": return "cores";

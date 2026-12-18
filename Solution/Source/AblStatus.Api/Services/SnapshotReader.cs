@@ -160,6 +160,25 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
             // 'restart' events for this workload).
             var restarts = latest.Events.Where(e => e.Kind == "k8s" && e.Entity == id && e.Type == "restart").Sum(e => (double)e.Counter);
 
+            var k8sMetrics = new List<Metric>
+            {
+                Metric("replicas", "Replicas", "frac", avail, null, spec),
+                Metric("cpu", "CPU", "cores", cpu, "cores"),
+                Metric("ram", "RAM", "bytes", ram, "B"),
+                Metric("restarts", "Restarts", "num", restarts, null),
+            };
+
+            // Per-service disk I/O throughput (rootfs/writable layer). Only shown
+            // when cAdvisor has an fs sample for this workload.
+            if (k.FsReadBytes.HasValue)
+            {
+                k8sMetrics.Add(Metric("fsRead", "Disk read (5m avg)", "bps", k.FsReadBytes, "B/s"));
+            }
+            if (k.FsWriteBytes.HasValue)
+            {
+                k8sMetrics.Add(Metric("fsWrite", "Disk write (5m avg)", "bps", k.FsWriteBytes, "B/s"));
+            }
+
             services.Add(new Service
             {
                 Id = id,
@@ -169,13 +188,7 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
                 Status = status,
                 Uptime = latest.Health.ContainsKey(k8sHealthKey) ? UptimeFor(k8sHealthKey) : null,
                 Updated = k.FetchedAt,
-                Metrics = new List<Metric>
-                {
-                    Metric("replicas", "Replicas", "frac", avail, null, spec),
-                    Metric("cpu", "CPU", "cores", cpu, "cores"),
-                    Metric("ram", "RAM", "bytes", ram, "B"),
-                    Metric("restarts", "Restarts", "num", restarts, null),
-                },
+                Metrics = k8sMetrics,
             });
         }
 
@@ -289,6 +302,17 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
             if (latest.Tokens.TryGetValue(n, out var tok) && tok.TotalTokens.HasValue)
             {
                 dockerMetrics.Add(Metric("tokens", "Total tokens", "tokens", tok.TotalTokens.Value, "tokens"));
+            }
+
+            // Per-service disk I/O throughput (rootfs/writable layer). Only shown
+            // when cAdvisor has an fs sample for this container.
+            if (d.FsReadBytes.HasValue)
+            {
+                dockerMetrics.Add(Metric("fsRead", "Disk read (5m avg)", "bps", d.FsReadBytes, "B/s"));
+            }
+            if (d.FsWriteBytes.HasValue)
+            {
+                dockerMetrics.Add(Metric("fsWrite", "Disk write (5m avg)", "bps", d.FsWriteBytes, "B/s"));
             }
 
             services.Add(new Service

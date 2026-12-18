@@ -118,14 +118,17 @@ public sealed class Store : IDisposable
             using var cmd = db.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText =
-                "INSERT INTO \"docker-compose-services\" (host, container, fetched_at, cpu_utilization, ram_utilization) " +
-                "VALUES ($host, $container, $t, $cpu, $ram) " +
-                "ON CONFLICT(host, container, fetched_at) DO UPDATE SET cpu_utilization = excluded.cpu_utilization, ram_utilization = excluded.ram_utilization;";
+                "INSERT INTO \"docker-compose-services\" (host, container, fetched_at, cpu_utilization, ram_utilization, fs_read_bytes, fs_write_bytes) " +
+                "VALUES ($host, $container, $t, $cpu, $ram, $fsRead, $fsWrite) " +
+                "ON CONFLICT(host, container, fetched_at) DO UPDATE SET cpu_utilization = excluded.cpu_utilization, ram_utilization = excluded.ram_utilization, " +
+                "fs_read_bytes = excluded.fs_read_bytes, fs_write_bytes = excluded.fs_write_bytes;";
             cmd.Parameters.AddWithValue("$host", d.Host);
             cmd.Parameters.AddWithValue("$container", d.Container);
             cmd.Parameters.AddWithValue("$t", d.FetchedAt.ToUniversalTime().ToString("o"));
             cmd.Parameters.AddWithValue("$cpu", Val(d.CpuUtilization));
             cmd.Parameters.AddWithValue("$ram", Val(d.RamUtilization));
+            cmd.Parameters.AddWithValue("$fsRead", Val(d.FsReadBytes));
+            cmd.Parameters.AddWithValue("$fsWrite", Val(d.FsWriteBytes));
             cmd.ExecuteNonQuery();
         }
 
@@ -134,10 +137,11 @@ public sealed class Store : IDisposable
             using var cmd = db.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText =
-                "INSERT INTO \"kubernetes-services\" (namespace, workload, fetched_at, replicas_desired, replicas_ready, cpu_utilization, ram_utilization) " +
-                "VALUES ($ns, $workload, $t, $desired, $ready, $cpu, $ram) " +
+                "INSERT INTO \"kubernetes-services\" (namespace, workload, fetched_at, replicas_desired, replicas_ready, cpu_utilization, ram_utilization, fs_read_bytes, fs_write_bytes) " +
+                "VALUES ($ns, $workload, $t, $desired, $ready, $cpu, $ram, $fsRead, $fsWrite) " +
                 "ON CONFLICT(namespace, workload, fetched_at) DO UPDATE SET replicas_desired = excluded.replicas_desired, replicas_ready = excluded.replicas_ready, " +
-                "cpu_utilization = excluded.cpu_utilization, ram_utilization = excluded.ram_utilization;";
+                "cpu_utilization = excluded.cpu_utilization, ram_utilization = excluded.ram_utilization, " +
+                "fs_read_bytes = excluded.fs_read_bytes, fs_write_bytes = excluded.fs_write_bytes;";
             cmd.Parameters.AddWithValue("$ns", k.Namespace);
             cmd.Parameters.AddWithValue("$workload", k.Workload);
             cmd.Parameters.AddWithValue("$t", k.FetchedAt.ToUniversalTime().ToString("o"));
@@ -145,6 +149,8 @@ public sealed class Store : IDisposable
             cmd.Parameters.AddWithValue("$ready", Val(k.ReplicasReady));
             cmd.Parameters.AddWithValue("$cpu", Val(k.CpuUtilization));
             cmd.Parameters.AddWithValue("$ram", Val(k.RamUtilization));
+            cmd.Parameters.AddWithValue("$fsRead", Val(k.FsReadBytes));
+            cmd.Parameters.AddWithValue("$fsWrite", Val(k.FsWriteBytes));
             cmd.ExecuteNonQuery();
         }
 
@@ -272,13 +278,13 @@ public sealed class Store : IDisposable
             result.Disks[diskKey(d.Host, d.Mount)] = d;
         }
         foreach (var d in QueryRows<DockerServiceRow>(db,
-                "SELECT host, container, fetched_at, cpu_utilization, ram_utilization FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY host, container ORDER BY fetched_at DESC) rn FROM \"docker-compose-services\") WHERE rn = 1;",
+                "SELECT host, container, fetched_at, cpu_utilization, ram_utilization, fs_read_bytes, fs_write_bytes FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY host, container ORDER BY fetched_at DESC) rn FROM \"docker-compose-services\") WHERE rn = 1;",
                 ReadDockerRow))
         {
             result.DockerServices[diskKey(d.Host, d.Container)] = d;
         }
         foreach (var k in QueryRows<K8sServiceRow>(db,
-                "SELECT namespace, workload, fetched_at, replicas_desired, replicas_ready, cpu_utilization, ram_utilization FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY namespace, workload ORDER BY fetched_at DESC) rn FROM \"kubernetes-services\") WHERE rn = 1;",
+                "SELECT namespace, workload, fetched_at, replicas_desired, replicas_ready, cpu_utilization, ram_utilization, fs_read_bytes, fs_write_bytes FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY namespace, workload ORDER BY fetched_at DESC) rn FROM \"kubernetes-services\") WHERE rn = 1;",
                 ReadK8sRow))
         {
             result.K8sServices[diskKey(k.Namespace, k.Workload)] = k;
@@ -848,7 +854,7 @@ public sealed class Store : IDisposable
             // Service-shaped series (k8s + docker). The frontend id is the bare
             // name; disambiguate by probing the DB on the identity columns —
             // k8s workloads first, then docker containers, then host fallback.
-            if (metric is "cpu" or "ram" or "restarts" or "replicas")
+            if (metric is "cpu" or "ram" or "restarts" or "replicas" or "fsRead" or "fsWrite")
             {
                 if (metric == "replicas")
                 {
@@ -861,7 +867,16 @@ public sealed class Store : IDisposable
                     return false;
                 }
 
-                // cpu / ram / restarts: prefer k8s, then docker, then host.
+                // Stored column for cpu / ram / fsRead / fsWrite.
+                var column = metric switch
+                {
+                    "cpu" => "cpu_utilization",
+                    "ram" => "ram_utilization",
+                    "fsRead" => "fs_read_bytes",
+                    _ => "fs_write_bytes",
+                };
+
+                // cpu / ram / restarts / fsRead / fsWrite: prefer k8s, then docker.
                 if (K8sExists(db, id))
                 {
                     if (metric == "restarts")
@@ -871,9 +886,7 @@ public sealed class Store : IDisposable
                         target = EventTarget("kind = 'k8s' AND entity = $a", new[] { "$a", id }, "restart");
                         return true;
                     }
-                    target = TableTarget("\"kubernetes-services\"",
-                        metric == "cpu" ? "cpu_utilization" : "ram_utilization",
-                        "workload = $a", "$a", id);
+                    target = TableTarget("\"kubernetes-services\"", column, "workload = $a", "$a", id);
                     return true;
                 }
                 if (DockerExists(db, id))
@@ -887,13 +900,11 @@ public sealed class Store : IDisposable
                         return true;
                     }
                     var (dWhere, dParams) = DockerTarget(id);
-                    target = TableTarget("\"docker-compose-services\"",
-                        metric == "cpu" ? "cpu_utilization" : "ram_utilization",
-                        dWhere, dParams);
+                    target = TableTarget("\"docker-compose-services\"", column, dWhere, dParams);
                     return true;
                 }
-                // restarts is service-only — no host fallback.
-                if (metric == "restarts")
+                // restarts and fsRead / fsWrite are service-only — no host fallback.
+                if (metric is "restarts" or "fsRead" or "fsWrite")
                 {
                     return false;
                 }
@@ -1086,6 +1097,8 @@ public sealed class Store : IDisposable
         FetchedAt = ParseTs(r, 2),
         CpuUtilization = ReadD(r, 3),
         RamUtilization = ReadD(r, 4),
+        FsReadBytes = ReadD(r, 5),
+        FsWriteBytes = ReadD(r, 6),
     };
 
     private static K8sServiceRow ReadK8sRow(SqliteDataReader r) => new()
@@ -1097,6 +1110,8 @@ public sealed class Store : IDisposable
         ReplicasReady = ReadI(r, 4),
         CpuUtilization = ReadD(r, 5),
         RamUtilization = ReadD(r, 6),
+        FsReadBytes = ReadD(r, 7),
+        FsWriteBytes = ReadD(r, 8),
     };
 
     private static GpuRow ReadGpuRow(SqliteDataReader r) => new()
