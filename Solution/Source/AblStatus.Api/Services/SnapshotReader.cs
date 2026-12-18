@@ -305,11 +305,11 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
         }
 
         // ---- groups + overview ----
-        var groupOrder = new[] { "hosts", "gpu", "kubernetes", "containers", "k3s" };
+        var groupOrder = new[] { "hosts", "kubernetes", "containers", "gpu", "k3s" };
         var groups = groupOrder.Select(id => new Group
         {
             Id = id,
-            Name = id == "containers" ? "Docker containers" : id,
+            Name = GroupName(id),
             Status = Status.Up,
             Services = new List<Service>(),
         }).ToDictionary(g => g.Id);
@@ -402,6 +402,13 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
     }
 
     // ---- helpers ----
+
+    private static string GroupName(string id) => id switch
+    {
+        "containers" => "Docker containers",
+        "gpu" => "GPUs",
+        _ => id,
+    };
 
     private static Metric Metric(string name, string label, string format, double? value, string? unit, double? value2 = null, string? detail = null, bool hidden = false, bool cardOnly = false) => new()
     {

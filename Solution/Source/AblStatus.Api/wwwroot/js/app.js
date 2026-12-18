@@ -297,12 +297,30 @@
     if (!box) return;
     const metric = cfg.metric;
     try {
-      const res = await fetch(API + "/series?series=" + encodeURIComponent(cfg.series) + "&since=" + cfg.since + "&step=5m");
+      const keys = [cfg.series].concat(cfg.tipKeys || []).filter((k, i, a) => a.indexOf(k) === i);
+      const res = await fetch(API + "/series?series=" + encodeURIComponent(keys.join(",")) + "&since=" + cfg.since + "&step=5m");
       const data = await res.json();
-      const s = (data.series && data.series[0]) || data;
-      const points = (s.points || []).map((p) => ({ t: new Date(p.t).getTime(), v: p.v }));
+      const byName = {};
+      for (const s of (data.series || [])) {
+        byName[s.name] = (s.points || []).map((p) => ({ t: new Date(p.t).getTime(), v: p.v }));
+      }
       const f = cfg.fmt || FMT.pct;
-      AblCharts.areaChart(box, points, { height: cfg.height, fmt: f.fmt, axisFmt: f.axis, id: cfg.gradId || "gradArea" });
+      // Main series: plotted as-is, or (when cfg.pctOf is set) as the used/total
+      // percentage at each timestamp — e.g. cluster memory plots % used so its
+      // header/axis/legend match cluster CPU, while the hover sub-line keeps the
+      // real GiB behind it.
+      let points = byName[cfg.series] || [];
+      if (cfg.pctOf) {
+        const tot = byName[cfg.pctOf] || [];
+        points = points.map((p) => {
+          const q = nearestIn(tot, p.t);
+          return { t: p.t, v: q && q.v ? p.v * 100 / q.v : p.v };
+        });
+      }
+      const tip = (cfg.tipKeys && cfg.tipKeys.length)
+        ? cfg.tipKeys.map((k, i) => ({ points: byName[k] || [], fmt: (cfg.tipFmt || [])[i] || f.fmt }))
+        : undefined;
+      AblCharts.areaChart(box, points, { height: cfg.height, fmt: f.fmt, axisFmt: f.axis, id: cfg.gradId || "gradArea", tip, yMax: f === FMT.pct ? 100 : undefined });
       const legend = document.getElementById(cfg.legend);
       if (legend) {
         const last = points.length ? points[points.length - 1].v : 0;
@@ -315,6 +333,17 @@
     } catch (e) {
       box.innerHTML = '<div class="empty">chart unavailable</div>';
     }
+  }
+
+  /** The point of a series nearest time t (null when the series is empty). */
+  function nearestIn(pts, t) {
+    if (!pts || !pts.length) return null;
+    let best = pts[0], bd = Infinity;
+    for (const p of pts) {
+      const dx = Math.abs(p.t - t);
+      if (dx < bd) { bd = dx; best = p; }
+    }
+    return best;
   }
 
   // Containers may share a bare name across hosts (the collector puts the host
@@ -434,10 +463,10 @@
     });
 
     // Row 1: cluster CPU (single) + top-10 services by CPU (overlay).
-    await loadSingleChart({ box: "chart-cpu", legend: "chart-cpu-legend", series: "system:cpu", metric: findSys(ov, "cpu"), since: cpuRange, height: 180, fmt: FMT.pct });
+    await loadSingleChart({ box: "chart-cpu", legend: "chart-cpu-legend", series: "system:cpu", metric: findSys(ov, "cpu"), since: cpuRange, height: 180, fmt: FMT.pct, tipKeys: ["system:cpuCores", "system:cpuTotal"], tipFmt: [FMT.cores.fmt, FMT.cores.fmt] });
     await loadSvcOverlay({ box: "chart-cpu-svc", legend: "chart-cpu-svc-legend", services, metricName: "cpu", format: "cores", since: "24h", height: 180, fmt: FMT.cores, top: 10 });
     // Row 2: cluster memory (single, GiB) + top-10 services by RAM (overlay, GiB).
-    await loadSingleChart({ box: "chart-ram", legend: "chart-ram-legend", series: "system:ram", metric: findSys(ov, "ram"), since: ramRange, height: 180, gradId: "gradRam", fmt: FMT.gib });
+    await loadSingleChart({ box: "chart-ram", legend: "chart-ram-legend", series: "system:ram", metric: findSys(ov, "ram"), since: ramRange, height: 180, gradId: "gradRam", fmt: FMT.pct, pctOf: "system:ramTotal", tipKeys: ["system:ram", "system:ramTotal"], tipFmt: [FMT.gib.fmt, FMT.gib.fmt] });
     await loadSvcOverlay({ box: "chart-ram-svc", legend: "chart-ram-svc-legend", services, metricName: "ram", format: "bytes", since: "24h", height: 180, fmt: FMT.gibB, top: 10 });
     // Row 3: per-host CPU (%) + per-host memory (%) overlays. Each line is a
     // host's own percentage (<host>:cpu / <host>:ram); the hover tooltip shows

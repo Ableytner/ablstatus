@@ -735,6 +735,19 @@ public sealed class Store : IDisposable
             target = TableTarget("hosts", "ram_used_bytes / 1073741824.0", groupBy: "host", agg: Sum);
             return true;
         }
+        if (name == "system:cpuTotal")
+        {
+            // Cluster total cores = sum of each host's total core count.
+            target = TableTarget("hosts", "cpu_total_cores", groupBy: "host", agg: Sum);
+            return true;
+        }
+        if (name == "system:ramTotal")
+        {
+            // Cluster total RAM (GiB) = sum of each host's total bytes, converted
+            // to GiB — the frontend formats it with FMT.gib.
+            target = TableTarget("hosts", "ram_total_bytes / 1073741824.0", groupBy: "host", agg: Sum);
+            return true;
+        }
         if (name == "system:gpuUtil")
         {
             target = TableTarget("gpus", "utilization", groupBy: "host, gpu", agg: Max);
