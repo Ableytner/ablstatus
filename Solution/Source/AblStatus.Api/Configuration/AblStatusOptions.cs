@@ -23,6 +23,21 @@ public sealed class AblStatusOptions
     public TimeSpan IntervalDuration => ParseDuration(Interval, TimeSpan.FromSeconds(30));
     public TimeSpan PruneAfterDuration => ParseDuration(PruneAfter, TimeSpan.FromDays(7));
 
+    /// <summary>
+    /// Fails fast on invalid configuration: the dashboard renders a fixed 24h
+    /// range, so the retention window must cover at least a full day.
+    /// </summary>
+    public void Validate()
+    {
+        if (PruneAfterDuration < TimeSpan.FromHours(24))
+        {
+            throw new InvalidOperationException(
+                $"AblStatus:PruneAfter ('{PruneAfter}') must be at least 24h — the dashboard " +
+                "renders a fixed 24h range and needs a full day of retained data. " +
+                "Set ABLSTATUS_PRUNE_AFTER to 24h or more.");
+        }
+    }
+
     /// <summary>Binds options from configuration, applying ABLSTATUS_* env overrides.</summary>
     public static AblStatusOptions Load(IConfiguration config)
     {

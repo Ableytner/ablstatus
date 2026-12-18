@@ -21,6 +21,7 @@ public class Program
 
         // ---- configuration ----
         var options = AblStatusOptions.Load(builder.Configuration);
+        options.Validate();
 
         // ---- services ----
         builder.Services.AddSingleton(options);

@@ -9,7 +9,7 @@ public class Service
     public string? Description { get; set; }
     public string? Url { get; set; }
     public Status Status { get; set; }
-    /// <summary>Rolling 7-day uptime percentage; null when no healthcheck probe (rendered as "-").</summary>
+    /// <summary>Rolling uptime percentage over the configured retention window; null when no healthcheck probe (rendered as "-").</summary>
     public double? Uptime { get; set; }
     public List<Metric> Metrics { get; set; } = new();
     public DateTime Updated { get; set; }

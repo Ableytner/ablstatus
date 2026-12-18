@@ -32,7 +32,7 @@ public class Metric
     public bool Hidden { get; set; }
     /// <summary>
     /// Rendered as a stat card only — no chart panel on the service detail
-    /// page (e.g. a 7-day aggregate with no meaningful per-range history).
+    /// page (e.g. a retention-window aggregate with no meaningful per-range history).
     /// </summary>
     public bool CardOnly { get; set; }
 }

@@ -25,6 +25,8 @@
     gibB:  { fmt: (v) => (v / GiB).toFixed(1) + " GiB", axis: (v) => AblCharts.fmtAxis(v / GiB) },
   };
 
+  // Config from /api/v1/config (retention window); fetched once at init.
+  let CONFIG = null;
   let lastUpdatedAt = null;
   let cpuRange = "24h";
   let ramRange = "24h";
@@ -48,6 +50,13 @@
 
   function dot(status, pulse) {
     return `<span class="dot ${status}${pulse ? " pulse" : ""}"></span>`;
+  }
+
+  // "7-day rolling" / "14-day rolling" from the configured retention window;
+  // non-whole-day retentions fall back to the raw duration string.
+  function rollingLabel() {
+    const d = CONFIG.retentionDays;
+    return Number.isInteger(d) ? `${d}-day rolling` : `${CONFIG.retention} rolling`;
   }
 
   // Recompute the "updated Xs ago" labels from the last snapshot's updatedAt;
@@ -127,7 +136,7 @@
       { label: "Operational", value: ov.up, cls: "up", sub: "services up" },
       { label: "Degraded", value: ov.degraded, cls: "degraded", sub: "reduced performance" },
       { label: "Down", value: ov.down, cls: "down", sub: "unavailable" },
-      { label: "Avg uptime", value: ov.avgUptime != null ? ov.avgUptime.toFixed(2) + "<small>%</small>" : "–", cls: "", sub: "7-day rolling", raw: true },
+      { label: "Avg uptime", value: ov.avgUptime != null ? ov.avgUptime.toFixed(2) + "<small>%</small>" : "–", cls: "", sub: rollingLabel(), raw: true },
       ...sysCards,
       { label: "Services", value: ov.totalServices, cls: "", sub: ov.unknown ? ov.unknown + " unknown" : "monitored", raw: true },
     ];
@@ -233,7 +242,7 @@
             <tr>
               ${th("name", "Service")}
               ${cols.map((c) => th(c.name, AblCharts.metricLabel(c), { num: true })).join("")}
-              ${showUptime ? th("uptime", "Uptime (7d)", { num: true, style: "width:140px" }) : ""}
+              ${showUptime ? th("uptime", "Uptime (" + CONFIG.retention + ")", { num: true, style: "width:140px" }) : ""}
             </tr>
           </thead>
           <tbody>
@@ -285,7 +294,10 @@
 
   function renderRangePick(el, current, onPick) {
     if (!el) return;
-    const ranges = [["24h", "24h"], ["7d", "7d"]];
+    // The second range is the full retention window; drop it when it equals
+    // the 24h range (retention configured to exactly 24h).
+    const ranges = [["24h", "24h"]];
+    if (CONFIG.retention !== "24h") ranges.push([CONFIG.retention, CONFIG.retention]);
     el.innerHTML = ranges.map(([k, l]) =>
       `<button data-r="${k}" class="${k === current ? "active" : ""}">${l}</button>`).join("");
     el.querySelectorAll("button").forEach((b) =>
@@ -500,6 +512,10 @@
   }
 
   async function init() {
+    // Hard dependency, no fallback: the labels and range buttons below are
+    // derived from this, so a failure must abort init (blank page) rather
+    // than silently render wrong windows.
+    CONFIG = await fetch(API + "/config").then((r) => r.json());
     await loadNotice();
     await refresh();
     setInterval(refresh, REFRESH_MS);

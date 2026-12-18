@@ -21,7 +21,7 @@ Solution/
   Source/
     AblStatus.Core/
       Models/          Status, Metric, Service, Notice
-      Collectors/      ICollector, IBackfillable, PrometheusCollector
+      Collectors/      ICollector, PrometheusCollector
     AblStatus.DataAccess/
       Migrations/      0001-initial.sql
       DbMigrationHandler.cs
@@ -29,7 +29,7 @@ Solution/
     AblStatus.Api/
       Program.cs
       Configuration/   AblStatusOptions
-      Services/        CollectorService, CyclicBackgroundService, LatestSnapshot, CollectorStatus, NoticeFile
+      Services/        CollectorService, CyclicBackgroundService, CollectorStatus, NoticeFile, PruneService, SnapshotReader
       Controllers/     OverviewController, StatusController
       wwwroot/         index.html, service.html, js/, css/
       Dockerfile
@@ -75,8 +75,7 @@ these environment variables taking precedence:
 | Variable | Default | Description |
 |---|---|---|
 | `ABLSTATUS_INTERVAL` | `30s` | How often the collector refreshes the snapshot. |
-| `ABLSTATUS_BACKFILL` | `24h` | How much history to seed on first run (range-queried from Prometheus). |
-| `ABLSTATUS_PRUNE_AFTER` | `7d` | Delete metric points older than this. |
+| `ABLSTATUS_PRUNE_AFTER` | `7d` | Delete metric points older than this. The dashboard's rolling windows (uptime, restart counters, energy card, chart range buttons) span exactly this duration. Must be at least `24h` — the app refuses to start otherwise. |
 | `ABLSTATUS_PROMETHEUS_URL` | `` | Prometheus-compatible query endpoint. |
 
 The SQLite database path is hard-coded to `/data/ablstatus.db` (the container's
@@ -124,14 +123,14 @@ Durations are single-segment strings (`30s`, `5m`, `24h`, `7d`, `1.5h`).
 
 ### Data flow
 
-1. On startup the `CollectorService` (a `CyclicBackgroundService`) backfills
-   `ABLSTATUS_BACKFILL` of history straight from Prometheus so charts are
-   populated immediately.
-2. A background loop then re-collects every `ABLSTATUS_INTERVAL`, updates the
-   in-memory `LatestSnapshot`, and persists one point per metric at the current
-   5-minute bucket (idempotent — repeated ticks in a bucket overwrite).
-3. The public API reads the in-memory snapshot (no DB hit on the hot path);
-   charts read from SQLite.
+1. On startup the `CollectorService` (a `CyclicBackgroundService`) performs its
+   first collection immediately, so charts start populating without waiting
+   for an interval to elapse.
+2. A background loop then re-collects every `ABLSTATUS_INTERVAL` and persists
+   one point per metric at the current 5-minute bucket (idempotent — repeated
+   ticks in a bucket overwrite).
+3. The public API reads the latest bucketed rows from SQLite on every request
+   (`SnapshotReader`); charts read from the same tables.
 4. Metric points older than `ABLSTATUS_PRUNE_AFTER` are pruned by a dedicated
    `PruneService`, which runs once at startup and then exactly once per day.
 5. The status banner is read from the mounted `/data/notice.json` file on
@@ -198,10 +197,9 @@ Service status is derived from the metric values (e.g. a deployment is
 container shows `degraded` for 1h after a detected restart, mirroring the
 k8s grace rule.
 
-**History.** `PrometheusCollector` implements `IBackfillable`, so on first run
-each series is seeded from `query_range` over `ABLSTATUS_BACKFILL` (default
-24h) — charts are populated immediately rather than waiting for ticks to
-accumulate. After that, the normal 30s tick persists one point per metric.
+**History.** Nothing is seeded retroactively: charts start empty and fill up
+from the first tick, with one point per metric persisted at the current
+5-minute bucket.
 
 **Label caveats** (verified against the live endpoint):
 
@@ -218,9 +216,7 @@ accumulate. After that, the normal 30s tick persists one point per metric.
   counter with no `deployment` label to range-query, and container restarts
   are *derived* — cAdvisor exposes no docker restart counter, only the
   `container_start_time_seconds` gauge, so the collector increments the count
-  whenever the start time changes between ticks. Neither is backfillable;
-  **replica** and **container** CPU/RAM history are backfilled directly
-  (cAdvisor's `name` label is stable).
+  whenever the start time changes between ticks.
 - **Container restart state is durable across `compose down && up`**: the
   cumulative count and last-seen start time live in the `counters` table keyed
   by container id, so a container that is stopped and recreated with the same
@@ -237,17 +233,9 @@ public interface ICollector
     string Name { get; }
     Task<Snapshot> CollectAsync(CancellationToken ct = default);
 }
-
-// optional — collectors that can seed history straight from the data source:
-public interface IBackfillable
-{
-    IReadOnlyList<string> SeriesKeys { get; }
-    IReadOnlyList<MetricPoint> Backfill(string series, DateTime since, DateTime until, TimeSpan step);
-    IReadOnlyList<MetricPoint> SystemSeries(string key, DateTime since, DateTime until, TimeSpan step);
-}
 ```
 
-`PrometheusCollector` implements both. It is registered directly in `Program.cs`:
+`PrometheusCollector` implements `ICollector`. It is registered directly in `Program.cs`:
 
 ```csharp
 builder.Services.AddSingleton<ICollector>(sp => new PrometheusCollector(

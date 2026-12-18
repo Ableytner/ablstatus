@@ -21,9 +21,10 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
     /// </summary>
     public Snapshot? Read()
     {
-        // All retained events (7-day window) so the restart/scale cells can show
-        // a cumulative SUM(counter); the 1h "grace" is filtered below.
-        var latest = store.ReadLatest(TimeSpan.FromDays(7));
+        // All retained events (full retention window) so the restart/scale
+        // cells can show a cumulative SUM(counter); the 1h "grace" is filtered
+        // below.
+        var latest = store.ReadLatest(options.PruneAfterDuration);
         if (latest.Hosts.Count == 0 && latest.K8sServices.Count == 0 && latest.DockerServices.Count == 0
             && latest.Gpus.Count == 0 && latest.K3s is null)
             return null;
@@ -35,12 +36,12 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
         var services = new List<Service>();
         var hostActuals = new List<Metric>();
 
-        // ---- health probes: 7-day uptime + down detection ----
+        // ---- health probes: rolling uptime over the full retention window + down detection ----
         // "Probed" = has a heartbeat row in the retention window. Uptime =
         // fraction of expected ticks with a success row; Down when the last
         // heartbeat is older than the last two fetches. Non-probed services
         // keep their derived status and show "-" for uptime.
-        var since = now - TimeSpan.FromDays(7);
+        var since = now - options.PruneAfterDuration;
         var uptimeMap = store.ReadUptime(since);
         var expectedTicks = Math.Max(1, (int)Math.Floor((now - since).TotalSeconds / options.IntervalDuration.TotalSeconds));
         var healthCutoff = now - 2 * options.IntervalDuration;
@@ -205,10 +206,10 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
             double? gPower = latest.Gpus.Values.Where(g => g.PowerWatts.HasValue).Select(g => g.PowerWatts!.Value).DefaultIfEmpty().Max();
             var gpuUpdated = latest.Gpus.Values.Select(g => g.FetchedAt).DefaultIfEmpty().Max();
 
-            // 7-day energy: the prune window, so this always covers all
-            // retained data. Card only — a fixed 7-day aggregate has no
-            // meaningful per-range history to chart.
-            var energy7d = store.ReadGpuEnergyKwh(now - TimeSpan.FromDays(7));
+            // Energy over the full retention window, so this always covers
+            // all retained data. Card only — a fixed retention aggregate has
+            // no meaningful per-range history to chart.
+            var energy = store.ReadGpuEnergyKwh(now - options.PruneAfterDuration);
 
             services.Add(new Service
             {
@@ -225,7 +226,7 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
                     Metric("vram", "VRAM", "pct", gVramPct, "%"),
                     Metric("temp", "Temp", "c", gTemp, "°C"),
                     Metric("power", "Power", "w", gPower, "W"),
-                    Metric("energy7d", "Power used (7d)", "kwh", energy7d, "kWh", cardOnly: true),
+                    Metric("energy", $"Power used ({options.PruneAfter})", "kwh", energy, "kWh", cardOnly: true),
                 },
             });
         }

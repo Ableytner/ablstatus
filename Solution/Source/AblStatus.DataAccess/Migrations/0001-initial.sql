@@ -92,7 +92,8 @@ CREATE TABLE IF NOT EXISTS tokens (
 CREATE INDEX IF NOT EXISTS idx_tokens_fetched_at ON tokens(fetched_at);
 
 -- ── k3s cluster ──────────────────────────────────────────────────────────
--- Not keyed (only ever one cluster). One row per tick, 7-day pruned.
+-- Not keyed (only ever one cluster). One row per tick, pruned after the
+-- configured retention window (AblStatus:PruneAfter).
 CREATE TABLE IF NOT EXISTS k3s (
     fetched_at              TIMESTAMP NOT NULL PRIMARY KEY,
     node_count              INTEGER,   -- total nodes (status: ready < total => degraded)

@@ -249,7 +249,7 @@ a.brand:hover { text-decoration: none; }
 /* compact range toggle used in panel heads */
 .range-pick { display: flex; gap: 4px; }
 /* right side of a panel head: unit meta label + range toggle, kept together
-   so the label sits just left of the 24h / 7d buttons */
+   so the label sits just left of the 24h / retention buttons */
 .head-right { display: flex; align-items: center; gap: 12px; }
 .head-right .meta { font-size: 12.5px; color: var(--text-2); }
 .range-pick button {

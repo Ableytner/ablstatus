@@ -440,7 +440,8 @@ public sealed class Store : IDisposable
     /// <summary>
     /// Distinct ticks with a successful heartbeat per identity within [since, now]
     /// (key "entity:kind:host" → tick count). The Reader divides by the expected
-    /// tick count for the 7-day uptime. Identities with no rows are absent.
+    /// tick count for the rolling (retention-window) uptime. Identities with no
+    /// rows are absent.
     /// </summary>
     public Dictionary<string, int> ReadUptime(DateTime since)
     {

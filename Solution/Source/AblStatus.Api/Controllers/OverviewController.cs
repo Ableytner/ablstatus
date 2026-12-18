@@ -51,6 +51,23 @@ public class OverviewController(SnapshotReader reader, Store store, CollectorSta
         return Ok(BuildSourceStatus());
     }
 
+    /// <summary>
+    /// Static configuration the frontend needs to render dynamic labels and
+    /// range buttons. <c>retention</c> is the raw duration string (usable as
+    /// a <c>since=</c> query value); <c>retentionDays</c> is the same value
+    /// in days for label formatting.
+    /// </summary>
+    [HttpGet("config")]
+    public IActionResult Config()
+    {
+        Response.Headers.CacheControl = "no-store";
+        return Ok(new
+        {
+            retention = _options.PruneAfter,
+            retentionDays = _options.PruneAfterDuration.TotalDays,
+        });
+    }
+
     /// <summary>Flat list of services.</summary>
     [HttpGet("services")]
     public IActionResult Services()

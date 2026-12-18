@@ -6,10 +6,10 @@
   const id = location.pathname.split("/").filter(Boolean).pop();
 
   const STATUS_LABEL = { up: "Operational", degraded: "Degraded", down: "Down", unknown: "Unknown" };
-  const RANGES = [
-    { key: "24h", label: "24h", since: "24h" },
-    { key: "7d", label: "7d", since: "7d" },
-  ];
+  // Config from /api/v1/config (retention window); fetched once at init.
+  // RANGES is built from it: the second range is always the full retention.
+  let CONFIG = null;
+  let RANGES = [];
   const PALETTE = ["#2f6fed", "#12c784", "#f5a623", "#e05297", "#8b5cf6", "#06b6d4"];
   const REFRESH_MS = 30000;
   let range = "24h";
@@ -21,6 +21,12 @@
   }
   function dot(st) { return `<span class="dot ${st}"></span>`; }
   function colorFor(i) { return PALETTE[i % PALETTE.length]; }
+  // "7-day rolling" / "14-day rolling" from the configured retention window;
+  // non-whole-day retentions fall back to the raw duration string.
+  function rollingLabel() {
+    const d = CONFIG.retentionDays;
+    return Number.isInteger(d) ? `${d}-day rolling` : `${CONFIG.retention} rolling`;
+  }
   function ago(t) {
     if (!t) return "";
     const s = Math.floor((Date.now() - new Date(t).getTime()) / 1000);
@@ -83,7 +89,7 @@
     ];
     // gpu/k3s are single aggregate services with no uptime concept — no card.
     if (s.group !== "gpu" && s.group !== "k3s") {
-      cards.push({ label: "Uptime", value: s.uptime != null ? s.uptime.toFixed(2) + "<small>%</small>" : "–", raw: true, sub: "7-day rolling" });
+      cards.push({ label: "Uptime", value: s.uptime != null ? s.uptime.toFixed(2) + "<small>%</small>" : "–", raw: true, sub: rollingLabel() });
     }
     $("#stats").innerHTML = cards.map((c) =>
       `<div class="stat ${c.cls || ""}"${c.title ? ` title="${c.title}"` : ""}><div class="label">${esc(c.label)}</div><div class="value">${c.raw ? c.value : esc(c.value)}</div>${c.sub ? `<div class="delta">${esc(c.sub)}</div>` : ""}</div>`
@@ -93,8 +99,8 @@
 
   // Build one chart panel per metric. Called once; the range picker only
   // re-fetches data into these boxes, it does not rebuild the layout.
-  // Card-only metrics (e.g. a fixed 7-day aggregate) get a stat card but no
-  // chart panel.
+  // Card-only metrics (e.g. a fixed retention-window aggregate) get a stat
+  // card but no chart panel.
   function visibleMetrics() {
     return (svc.metrics || []).filter((m) => !m.hidden && !m.cardOnly);
   }
@@ -205,6 +211,16 @@
   }
 
   async function init() {
+    // Hard dependency, no fallback: the range buttons and the uptime label are
+    // derived from this, so a failure must abort init (blank page) rather
+    // than silently render wrong windows.
+    CONFIG = await fetch(API + "/config").then((r) => r.json());
+    // The second range is the full retention window; drop it when it equals
+    // the 24h range (retention configured to exactly 24h).
+    RANGES = [{ key: "24h", label: "24h", since: "24h" }];
+    if (CONFIG.retention !== "24h") {
+      RANGES.push({ key: CONFIG.retention, label: CONFIG.retention, since: CONFIG.retention });
+    }
     await loadNotice();
     await loadSource();
     const s = await loadService();
