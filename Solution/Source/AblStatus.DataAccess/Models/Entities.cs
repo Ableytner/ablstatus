@@ -105,6 +105,20 @@ public class K3sRow
     public double? CertDays { get; set; }
 }
 
+/// <summary>Heartbeat row (identity: entity + kind + host); written only on a successful probe.</summary>
+public class HealthRow
+{
+    /// <summary>Identity of the probed entity (container name / workload name).</summary>
+    public string Entity { get; set; } = "";
+    /// <summary>'docker' | 'k8s'.</summary>
+    public string Kind { get; set; } = "";
+    /// <summary>Raw cAdvisor instance for docker; '' for k8s.</summary>
+    public string Host { get; set; } = "";
+    public DateTime FetchedAt { get; set; }
+    /// <summary>Probe round-trip time in milliseconds.</summary>
+    public double LatencyMs { get; set; }
+}
+
 /// <summary>
 /// One event (append-only; PK = entity + kind + host + occurred_at + type).
 /// counter: restart/recreate = delta count; scale = new targeted count
@@ -139,4 +153,5 @@ public class TickData
     public List<TokenRow> Tokens { get; set; } = new();
     public K3sRow? K3s { get; set; }
     public List<EventRow> Events { get; set; } = new();
+    public List<HealthRow> Health { get; set; } = new();
 }

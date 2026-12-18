@@ -127,7 +127,7 @@
       { label: "Operational", value: ov.up, cls: "up", sub: "services up" },
       { label: "Degraded", value: ov.degraded, cls: "degraded", sub: "reduced performance" },
       { label: "Down", value: ov.down, cls: "down", sub: "unavailable" },
-      { label: "Avg uptime", value: ov.avgUptime.toFixed(2) + "<small>%</small>", cls: "", sub: "30-day rolling", raw: true },
+      { label: "Avg uptime", value: ov.avgUptime != null ? ov.avgUptime.toFixed(2) + "<small>%</small>" : "–", cls: "", sub: "7-day rolling", raw: true },
       ...sysCards,
       { label: "Services", value: ov.totalServices, cls: "", sub: ov.unknown ? ov.unknown + " unknown" : "monitored", raw: true },
     ];
@@ -163,6 +163,9 @@
   // ---------- column sorting ----------
   // Groups whose tables support click-to-sort columns.
   const SORTABLE_GROUPS = { kubernetes: 1, containers: 1 };
+  // Groups whose single aggregate service has no uptime concept (no healthcheck
+  // probe) — the uptime column is hidden for them.
+  const NO_UPTIME_GROUPS = { gpu: 1, k3s: 1 };
 
   function metricVal(s, name) {
     const m = (s.metrics || []).find((x) => x.name === name);
@@ -173,7 +176,7 @@
     if (!col || dir === 0) return services.slice();
     const val = (s) => {
       if (col === "name") return s.name.toLowerCase();
-      if (col === "uptime") return s.uptime;
+      if (col === "uptime") return s.uptime != null ? s.uptime : -1;
       const v = metricVal(s, col);
       return v == null ? -Infinity : v;
     };
@@ -202,6 +205,7 @@
     host.innerHTML = ov.groups.map((g) => {
       const cols = groupColumns(g);
       const sortable = !!SORTABLE_GROUPS[g.id];
+      const showUptime = !NO_UPTIME_GROUPS[g.id];
       const st = sortState[g.id] || { col: null, dir: 0 };
       const svcs = sortable ? sortServices(g.services, st.col, st.dir) : g.services;
       const th = (key, label, opts) => {
@@ -221,14 +225,14 @@
           <h3>${esc(g.name)}</h3>
           <span class="count">${g.upCount}/${g.serviceCount} up</span>
           <span class="spacer"></span>
-          <span class="uptime">${g.uptime.toFixed(1)}% uptime</span>
+          <span class="uptime">${g.uptime != null ? g.uptime.toFixed(1) + "% uptime" : ""}</span>
         </div>
         <table class="svc">
           <thead>
             <tr>
               ${th("name", "Service")}
               ${cols.map((c) => th(c.name, AblCharts.metricLabel(c), { num: true })).join("")}
-              ${th("uptime", "Uptime (30d)", { num: true, style: "width:140px" })}
+              ${showUptime ? th("uptime", "Uptime (7d)", { num: true, style: "width:140px" }) : ""}
             </tr>
           </thead>
           <tbody>
@@ -259,15 +263,17 @@
       const title = m && m.detail ? ` title="${esc(m.detail)}"` : "";
       return `<td class="num mono"${title}>${m ? esc(AblCharts.fmtMetric(m)) : "–"}</td>`;
     }).join("");
+    const showUptime = !NO_UPTIME_GROUPS[s.group];
     return `<tr>
       <td><div class="svc-row">${dot(s.status)}<div class="svc-name">${name}${ext}${s.description ? `<span class="desc">${esc(s.description)}</span>` : ""}</div></div></td>
       ${cells}
-      <td class="num">
+      ${showUptime ? `<td class="num">
+        ${s.uptime != null ? `
         <div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
           <span class="mono">${s.uptime.toFixed(1)}%</span>
           <span class="bar"><i style="width:${Math.min(100, s.uptime)}%"></i></span>
-        </div>
-      </td>
+        </div>` : '<span class="mono">–</span>'}
+      </td>` : ""}
     </tr>`;
   }
 

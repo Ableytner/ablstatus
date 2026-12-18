@@ -80,8 +80,11 @@
     const cards = [
       { label: "Status", value: STATUS_LABEL[s.status], cls: s.status, raw: true },
       ...metricCards,
-      { label: "Uptime", value: s.uptime.toFixed(2) + "<small>%</small>", raw: true, sub: "30-day rolling" },
     ];
+    // gpu/k3s are single aggregate services with no uptime concept — no card.
+    if (s.group !== "gpu" && s.group !== "k3s") {
+      cards.push({ label: "Uptime", value: s.uptime != null ? s.uptime.toFixed(2) + "<small>%</small>" : "–", raw: true, sub: "7-day rolling" });
+    }
     $("#stats").innerHTML = cards.map((c) =>
       `<div class="stat ${c.cls || ""}"${c.title ? ` title="${c.title}"` : ""}><div class="label">${esc(c.label)}</div><div class="value">${c.raw ? c.value : esc(c.value)}</div>${c.sub ? `<div class="delta">${esc(c.sub)}</div>` : ""}</div>`
     ).join("");

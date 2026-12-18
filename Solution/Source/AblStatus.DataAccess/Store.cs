@@ -221,6 +221,24 @@ public sealed class Store : IDisposable
             cmd.ExecuteNonQuery();
         }
 
+        // Health heartbeats (success only). PK includes fetched_at, so a
+        // re-fetch of the same tick upserts rather than duplicates.
+        foreach (var h in data.Health)
+        {
+            using var cmd = db.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText =
+                "INSERT INTO health (entity, kind, host, fetched_at, latency_ms) " +
+                "VALUES ($entity, $kind, $host, $t, $lat) " +
+                "ON CONFLICT(entity, kind, host, fetched_at) DO UPDATE SET latency_ms = excluded.latency_ms;";
+            cmd.Parameters.AddWithValue("$entity", h.Entity);
+            cmd.Parameters.AddWithValue("$kind", h.Kind);
+            cmd.Parameters.AddWithValue("$host", h.Host);
+            cmd.Parameters.AddWithValue("$t", h.FetchedAt.ToUniversalTime().ToString("o"));
+            cmd.Parameters.AddWithValue("$lat", h.LatencyMs);
+            cmd.ExecuteNonQuery();
+        }
+
         tx.Commit();
     }
 
@@ -294,6 +312,21 @@ public sealed class Store : IDisposable
                     CertDays = ReadD(reader, 5),
                 };
             }
+        }
+
+        // Latest successful heartbeat per identity (MAX(fetched_at)); the Reader
+        // decides "down" from staleness.
+        foreach (var row in QueryRows<HealthRow>(db,
+                "SELECT entity, kind, host, MAX(fetched_at) FROM health GROUP BY entity, kind, host;",
+                r => new HealthRow
+                {
+                    Entity = r.GetString(0),
+                    Kind = r.GetString(1),
+                    Host = r.IsDBNull(2) ? "" : r.GetString(2),
+                    FetchedAt = ParseTs(r, 3),
+                }))
+        {
+            result.Health[HealthKey(row.Entity, row.Kind, row.Host)] = row.FetchedAt;
         }
 
         var cutoff = DateTime.UtcNow - eventWindow;
@@ -397,6 +430,32 @@ public sealed class Store : IDisposable
         }
         return joules / 3_600_000.0;
     }
+
+    /// <summary>
+    /// Distinct ticks with a successful heartbeat per identity within [since, now]
+    /// (key "entity:kind:host" → tick count). The Reader divides by the expected
+    /// tick count for the 7-day uptime. Identities with no rows are absent.
+    /// </summary>
+    public Dictionary<string, int> ReadUptime(DateTime since)
+    {
+        var result = new Dictionary<string, int>();
+        using var db = Connect();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText =
+            "SELECT entity, kind, host, COUNT(DISTINCT fetched_at) FROM health " +
+            "WHERE fetched_at >= $since GROUP BY entity, kind, host;";
+        cmd.Parameters.AddWithValue("$since", since.ToUniversalTime().ToString("o"));
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var key = HealthKey(reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? "" : reader.GetString(2));
+            result[key] = reader.GetInt32(3);
+        }
+        return result;
+    }
+
+    /// <summary>Composite health identity key: "entity:kind:host".</summary>
+    public static string HealthKey(string entity, string kind, string host) => entity + ":" + kind + ":" + host;
 
     // ------------------------------------------------------------------
     // Read: historical series (for /series)
@@ -579,7 +638,7 @@ public sealed class Store : IDisposable
         using var tx = db.BeginTransaction();
         var ts = cutoff.ToUniversalTime().ToString("o");
         long total = 0;
-        foreach (var table in new[] { "hosts", "disks", "\"docker-compose-services\"", "\"kubernetes-services\"", "gpus", "tokens", "k3s", "events" })
+        foreach (var table in new[] { "hosts", "disks", "\"docker-compose-services\"", "\"kubernetes-services\"", "gpus", "tokens", "k3s", "events", "health" })
         {
             using var cmd = db.CreateCommand();
             cmd.Transaction = tx;
@@ -1077,4 +1136,9 @@ public sealed class LatestData
     public K3sRow? K3s { get; set; }
     /// <summary>Events within the request window (grace + restart/scale cells).</summary>
     public List<EventRow> Events { get; set; } = new();
+    /// <summary>
+    /// Latest successful health probe per identity (key "entity:kind:host" →
+    /// MAX(fetched_at)). The Reader decides "down" from a stale/absent heartbeat.
+    /// </summary>
+    public Dictionary<string, DateTime> Health { get; set; } = new();
 }

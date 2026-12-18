@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -19,6 +20,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
     private readonly HttpClient _http = http;
     private readonly string _baseUrl = baseUrl.TrimEnd('/');
     private readonly Store _store = store;
+    // Dedicated probe client: a hard 1 s timeout so a hung endpoint can't stall the tick.
+    private readonly HttpClient _probeHttp = new() { Timeout = TimeSpan.FromSeconds(1) };
 
     public string Name => "prometheus";
 
@@ -75,6 +78,12 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         // between ticks (the durable baseline lives in the previous row's fetched_at).
         var contStartQ = QueryAsync("container_start_time_seconds{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}", ct);
 
+        // Healthcheck discovery: `healthcheck.lan.url` surfaces in cAdvisor as
+        // `container_label_healthcheck_lan_url` (dots → underscores) on both jobs.
+        // Read the URL off memory working set; only non-empty labels are returned.
+        var contHealthQ = QueryAsync("container_memory_working_set_bytes{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\", container_label_healthcheck_lan_url!=\"\"}", ct);
+        var podHealthQ = QueryAsync("container_memory_working_set_bytes{job=\"kubelet-cadvisor\", id=~\".*pod[0-9a-f_]{36}.slice$\", container_label_healthcheck_lan_url!=\"\"}", ct);
+
         await Task.WhenAll(
             hostsQ, hostCpuQ, hostRamQ, hostDiskQ, hostCpuCoresQ, hostCpuTotalQ, hostRamTotalQ, hostRamUsedQ, hostDiskTotalQ, hostDiskUsedQ, hostBootQ,
             depSpecQ, depAvailQ, stsSpecQ, stsAvailQ, depRestartsQ, podInfoQ, k8sCpuQ, k8sRamQ,
@@ -82,7 +91,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             etcdQ, certsQ, nodesQ,
             livePodsQ,
             llamacppTokensQ,
-            contCpuQ, contRamQ, contStartQ);
+            contCpuQ, contRamQ, contStartQ,
+            contHealthQ, podHealthQ);
 
         // All tasks are complete here, so these awaits return synchronously.
         var hosts = await hostsQ;
@@ -117,6 +127,8 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         var contCpu = await contCpuQ;
         var contRam = await contRamQ;
         var contStart = await contStartQ;
+        var contHealth = await contHealthQ;
+        var podHealth = await podHealthQ;
 
         var now = DateTime.UtcNow;
         // Rows are stored per tick (fetched_at = the tick time); ReadSeries
@@ -466,6 +478,75 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
             });
         }
 
+        // ---- health probes (success heartbeats only) ----
+        // Probe each labelled container/pod (1 s timeout, 2xx = up) and persist a
+        // heartbeat row per success. The Reader decides "down" from a stale/absent
+        // heartbeat — nothing is written on failure.
+        var probes = new List<ProbeTarget>();
+
+        // docker: one probe per labelled container. mtls-sidecar-<name> → append /sidecar.
+        foreach (var r in contHealth)
+        {
+            var inst = r.Labels.GetValueOrDefault("instance");
+            var name = r.Labels.GetValueOrDefault("name");
+            var url = r.Labels.GetValueOrDefault("container_label_healthcheck_lan_url");
+            if (string.IsNullOrEmpty(inst) || string.IsNullOrEmpty(name) || string.IsNullOrEmpty(url)) continue;
+            var probeUrl = name!.StartsWith("mtls-sidecar-", StringComparison.Ordinal) ? url! + "/sidecar" : url!;
+            probes.Add(new ProbeTarget { Entity = name!, Kind = "docker", Host = inst!, Url = probeUrl });
+        }
+
+        // k8s: probe every labelled pod (one per pod). All pods of a workload share
+        // the same identity (entity = workload, host = ''), so the workload is "up"
+        // when at least one replica answered. Join pod → workload via kube_pod_info.
+        var k8sProbeSeen = new HashSet<(string, string)>();
+        foreach (var r in podHealth)
+        {
+            var ns = r.Labels.GetValueOrDefault("namespace");
+            var pod = r.Labels.GetValueOrDefault("pod");
+            var url = r.Labels.GetValueOrDefault("container_label_healthcheck_lan_url");
+            if (string.IsNullOrEmpty(ns) || string.IsNullOrEmpty(pod) || string.IsNullOrEmpty(url)) continue;
+            if (!k8sProbeSeen.Add((ns!, pod!))) continue; // one probe per pod
+            string? workload = null;
+            if (podWorkload.TryGetValue(pod!, out var w))
+            {
+                workload = w.kind switch
+                {
+                    "ReplicaSet" => DeploymentFromReplicaSet(w.name),
+                    "StatefulSet" => w.name,
+                    _ => null,
+                };
+            }
+            if (workload is null) continue;
+            probes.Add(new ProbeTarget { Entity = workload, Kind = "k8s", Host = "", Url = url! });
+        }
+
+        if (probes.Count > 0)
+        {
+            // Each probe returns its own row (or null); aggregated after WhenAll so
+            // the shared list is never mutated from concurrent continuations.
+            var probeTasks = probes.Select(async p =>
+            {
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                    var sw = Stopwatch.StartNew();
+                    using var resp = await _probeHttp.GetAsync(p.Url, cts.Token);
+                    sw.Stop();
+                    if (resp.IsSuccessStatusCode) // 2xx = up
+                    {
+                        return new HealthRow { Entity = p.Entity, Kind = p.Kind, Host = p.Host, FetchedAt = now, LatencyMs = sw.Elapsed.TotalMilliseconds };
+                    }
+                }
+                catch (Exception)
+                {
+                    // Timeout / connection error / non-2xx → down (no row written).
+                }
+                return null;
+            }).ToList();
+            var results = await Task.WhenAll(probeTasks);
+            data.Health.AddRange(results.Where(r => r is not null).Select(r => r!));
+        }
+
         // System aggregates are not persisted: the reader derives them from the
         // per-host rows (system:cpu / cpuCores / ram).
 
@@ -590,5 +671,13 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         public Dictionary<string, string> Labels { get; init; } = new();
         public DateTime Timestamp { get; init; }
         public double Value { get; init; }
+    }
+
+    private sealed class ProbeTarget
+    {
+        public string Entity { get; init; } = "";
+        public string Kind { get; init; } = "";
+        public string Host { get; init; } = "";
+        public string Url { get; init; } = "";
     }
 }

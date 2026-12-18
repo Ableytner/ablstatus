@@ -1,4 +1,5 @@
 using System.Globalization;
+using AblStatus.Api.Configuration;
 using AblStatus.Core.Models;
 using AblStatus.DataAccess;
 using AblStatus.DataAccess.Models;
@@ -11,7 +12,7 @@ namespace AblStatus.Api.Services;
 /// labels, formats, units, status, grouping, uptime). This is the only place
 /// that knows how the data looks on screen.
 /// </summary>
-public sealed class SnapshotReader(Store store)
+public sealed class SnapshotReader(Store store, AblStatusOptions options)
 {
     /// <summary>
     /// Builds the current <see cref="Snapshot"/> from the database.
@@ -33,6 +34,22 @@ public sealed class SnapshotReader(Store store)
         var recentEvents = latest.Events.Where(e => e.OccurredAt >= graceCutoff).ToList();
         var services = new List<Service>();
         var hostActuals = new List<Metric>();
+
+        // ---- health probes: 7-day uptime + down detection ----
+        // "Probed" = has a heartbeat row in the retention window. Uptime =
+        // fraction of expected ticks with a success row; Down when the last
+        // heartbeat is older than the last two fetches. Non-probed services
+        // keep their derived status and show "-" for uptime.
+        var since = now - TimeSpan.FromDays(7);
+        var uptimeMap = store.ReadUptime(since);
+        var expectedTicks = Math.Max(1, (int)Math.Floor((now - since).TotalSeconds / options.IntervalDuration.TotalSeconds));
+        var healthCutoff = now - 2 * options.IntervalDuration;
+        double? UptimeFor(string key) =>
+            uptimeMap.TryGetValue(key, out var upTicks)
+                ? Math.Clamp(upTicks / (double)expectedTicks * 100.0, 0, 100)
+                : null;
+        bool HealthDown(string key) =>
+            latest.Health.TryGetValue(key, out var last) && last < healthCutoff;
 
         // ---- hosts ----
         foreach (var (id, h) in latest.Hosts)
@@ -100,7 +117,7 @@ public sealed class SnapshotReader(Store store)
                 Group = "hosts",
                 Description = "Host node",
                 Status = status,
-                Uptime = 100.0,
+                Uptime = null,
                 Updated = h.FetchedAt,
                 Metrics = hostMetrics,
             });
@@ -133,6 +150,12 @@ public sealed class SnapshotReader(Store store)
             if (status == Status.Up && recentEvents.Any(e => e.Kind == "k8s" && e.Entity == id && e.Type is "restart" or "scale"))
                 status = Status.Degraded;
 
+            // Health probe: a stale heartbeat (no success within the last two
+            // fetches) overrides the derived status to Down.
+            var k8sHealthKey = Store.HealthKey(id, "k8s", "");
+            if (latest.Health.ContainsKey(k8sHealthKey) && HealthDown(k8sHealthKey))
+                status = Status.Down;
+
             // The restarts cell is the cumulative count (running SUM of the
             // 'restart' events for this workload).
             var restarts = latest.Events.Where(e => e.Kind == "k8s" && e.Entity == id && e.Type == "restart").Sum(e => (double)e.Counter);
@@ -144,7 +167,7 @@ public sealed class SnapshotReader(Store store)
                 Group = "kubernetes",
                 Description = ns,
                 Status = status,
-                Uptime = 100.0,
+                Uptime = latest.Health.ContainsKey(k8sHealthKey) ? UptimeFor(k8sHealthKey) : null,
                 Updated = k.FetchedAt,
                 Metrics = new List<Metric>
                 {
@@ -181,7 +204,7 @@ public sealed class SnapshotReader(Store store)
                 Group = "gpu",
                 Description = "GPU",
                 Status = gUtil.HasValue ? Status.Up : Status.Unknown,
-                Uptime = 100.0,
+                Uptime = null,
                 Updated = gpuUpdated,
                 Metrics = new List<Metric>
                 {
@@ -212,7 +235,7 @@ public sealed class SnapshotReader(Store store)
                 Group = "k3s",
                 Description = $"{ready}/{total} nodes ready",
                 Status = k3sStatus,
-                Uptime = 100.0,
+                Uptime = null,
                 Updated = k3s.FetchedAt,
                 Metrics = new List<Metric>
                 {
@@ -243,6 +266,12 @@ public sealed class SnapshotReader(Store store)
                 ? Status.Degraded
                 : Status.Up;
 
+            // Health probe: a stale heartbeat (no success within the last two
+            // fetches) overrides the derived status to Down.
+            var dockerHealthKey = Store.HealthKey(n, "docker", inst);
+            if (latest.Health.ContainsKey(dockerHealthKey) && HealthDown(dockerHealthKey))
+                status = Status.Down;
+
             // The restarts cell is the cumulative recreate count (all retained
             // events, not just the last hour).
             var restarts = latest.Events.Where(e => e.Kind == "docker" && e.Entity == n && e.Host == inst && e.Type == "recreate").Sum(e => (double)e.Counter);
@@ -269,7 +298,7 @@ public sealed class SnapshotReader(Store store)
                 Group = "containers",
                 Description = description,
                 Status = status,
-                Uptime = 100.0,
+                Uptime = latest.Health.ContainsKey(dockerHealthKey) ? UptimeFor(dockerHealthKey) : null,
                 Updated = d.FetchedAt,
                 Metrics = dockerMetrics,
             });
@@ -287,6 +316,7 @@ public sealed class SnapshotReader(Store store)
 
         var counts = new Dictionary<Status, int>();
         double totalUptime = 0;
+        int uptimeCount = 0;
         foreach (var svc in services)
         {
             var g = groups[svc.Group];
@@ -294,12 +324,18 @@ public sealed class SnapshotReader(Store store)
             g.ServiceCount++;
             if (svc.Status == Status.Up) g.UpCount++;
             g.Status = g.Status.Worse(svc.Status);
-            totalUptime += svc.Uptime;
+            // Uptime is only averaged over probed services (non-null).
+            if (svc.Uptime is { } u)
+            {
+                totalUptime += u;
+                uptimeCount++;
+            }
             counts[svc.Status] = counts.GetValueOrDefault(svc.Status) + 1;
         }
         foreach (var g in groups.Values)
         {
-            if (g.Services.Count > 0) g.Uptime = g.Services.Average(m => m.Uptime);
+            var probed = g.Services.Where(m => m.Uptime.HasValue).Select(m => m.Uptime!.Value);
+            if (probed.Any()) g.Uptime = probed.Average();
         }
 
         var overall = Status.Up;
@@ -355,7 +391,7 @@ public sealed class SnapshotReader(Store store)
             Degraded = counts.GetValueOrDefault(Status.Degraded),
             Down = counts.GetValueOrDefault(Status.Down),
             Unknown = counts.GetValueOrDefault(Status.Unknown),
-            AvgUptime = services.Count > 0 ? totalUptime / services.Count : 0,
+            AvgUptime = uptimeCount > 0 ? totalUptime / uptimeCount : null,
             OverallStatus = overall,
             Groups = groupOrder.Where(id => groups[id].Services.Count > 0).Select(id => groups[id]).ToList(),
             SystemMetrics = systemMetrics,

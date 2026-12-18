@@ -9,8 +9,8 @@ public class Service
     public string? Description { get; set; }
     public string? Url { get; set; }
     public Status Status { get; set; }
-    /// <summary>Rolling 30-day percentage.</summary>
-    public double Uptime { get; set; }
+    /// <summary>Rolling 7-day uptime percentage; null when no healthcheck probe (rendered as "-").</summary>
+    public double? Uptime { get; set; }
     public List<Metric> Metrics { get; set; } = new();
     public DateTime Updated { get; set; }
 }
@@ -23,8 +23,8 @@ public class Group
     public string? Description { get; set; }
     /// <summary>Worst of member services.</summary>
     public Status Status { get; set; }
-    /// <summary>Average of member services.</summary>
-    public double Uptime { get; set; }
+    /// <summary>Average of member services' uptime (non-null only); null when no member has a healthcheck.</summary>
+    public double? Uptime { get; set; }
     public int ServiceCount { get; set; }
     public int UpCount { get; set; }
     public List<Service> Services { get; set; } = new();
@@ -38,7 +38,8 @@ public class Overview
     public int Degraded { get; set; }
     public int Down { get; set; }
     public int Unknown { get; set; }
-    public double AvgUptime { get; set; }
+    /// <summary>Average of all services' uptime (non-null only); null when none has a healthcheck.</summary>
+    public double? AvgUptime { get; set; }
     public Status OverallStatus { get; set; }
     public List<Group> Groups { get; set; } = new();
     public List<Metric>? SystemMetrics { get; set; }
