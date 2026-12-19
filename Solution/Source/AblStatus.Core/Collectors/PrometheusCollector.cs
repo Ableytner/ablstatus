@@ -85,11 +85,10 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         // between ticks (the durable baseline lives in the previous row's fetched_at).
         var contStartQ = QueryAsync("container_start_time_seconds{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}", ct);
 
-        // Healthcheck discovery: `healthcheck.lan.url` surfaces in cAdvisor as
-        // `container_label_healthcheck_lan_url` (dots → underscores) on both jobs.
-        // Read the URL off memory working set; only non-empty labels are returned.
-        var contHealthQ = QueryAsync("container_memory_working_set_bytes{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\", container_label_healthcheck_lan_url!=\"\"}", ct);
-        var podHealthQ = QueryAsync("container_memory_working_set_bytes{job=\"kubelet-cadvisor\", id=~\".*pod[0-9a-f_]{36}.slice$\", container_label_healthcheck_lan_url!=\"\"}", ct);
+        // Healthcheck discovery: `healthcheck.ablstatus.url` surfaces in cAdvisor as
+        // `container_label_healthcheck_ablstatus_url` (dots → underscores) on both jobs.
+        var contHealthQ = QueryAsync("container_memory_working_set_bytes{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\", container_label_healthcheck_ablstatus_url!=\"\"}", ct);
+        var podHealthQ = QueryAsync("container_memory_working_set_bytes{job=\"kubelet-cadvisor\", id=~\".*pod[0-9a-f_]{36}.slice$\", container_label_healthcheck_ablstatus_url!=\"\"}", ct);
 
         await Task.WhenAll(
             hostsQ, hostCpuQ, hostRamQ, hostDiskQ, hostCpuCoresQ, hostCpuTotalQ, hostRamTotalQ, hostRamUsedQ, hostDiskTotalQ, hostDiskUsedQ, hostBootQ,
@@ -505,15 +504,26 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         // heartbeat — nothing is written on failure.
         var probes = new List<ProbeTarget>();
 
-        // docker: one probe per labelled container. mtls-sidecar-<name> → append /sidecar.
+        // docker: one probe per labelled container. A sidecar (mtls-sidecar-<name>)
+        // fronts <name> and serves both health endpoints, so it yields two
+        // heartbeats: one for the sidecar itself and one for the backend it
+        // fronts (entity = the name without the sidecar prefix).
+        const string SidecarPrefix = "mtls-sidecar-";
         foreach (var r in contHealth)
         {
             var inst = r.Labels.GetValueOrDefault("instance");
             var name = r.Labels.GetValueOrDefault("name");
-            var url = r.Labels.GetValueOrDefault("container_label_healthcheck_lan_url");
+            var url = r.Labels.GetValueOrDefault("container_label_healthcheck_ablstatus_url");
             if (string.IsNullOrEmpty(inst) || string.IsNullOrEmpty(name) || string.IsNullOrEmpty(url)) continue;
-            var probeUrl = name!.StartsWith("mtls-sidecar-", StringComparison.Ordinal) ? url! + "/sidecar" : url!;
-            probes.Add(new ProbeTarget { Entity = name!, Kind = "docker", Host = inst!, Url = probeUrl });
+            if (name!.StartsWith(SidecarPrefix, StringComparison.Ordinal))
+            {
+                probes.Add(new ProbeTarget { Entity = name!, Kind = "docker", Host = inst!, Url = HealthUrl(url!, "/ablstatus-health/sidecar") });
+                probes.Add(new ProbeTarget { Entity = name![SidecarPrefix.Length..], Kind = "docker", Host = inst!, Url = HealthUrl(url!, "/ablstatus-health/backend") });
+            }
+            else
+            {
+                probes.Add(new ProbeTarget { Entity = name!, Kind = "docker", Host = inst!, Url = HealthUrl(url!, "/ablstatus-health/backend") });
+            }
         }
 
         // k8s: probe every labelled pod (one per pod). All pods of a workload share
@@ -524,7 +534,7 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         {
             var ns = r.Labels.GetValueOrDefault("namespace");
             var pod = r.Labels.GetValueOrDefault("pod");
-            var url = r.Labels.GetValueOrDefault("container_label_healthcheck_lan_url");
+            var url = r.Labels.GetValueOrDefault("container_label_healthcheck_ablstatus_url");
             if (string.IsNullOrEmpty(ns) || string.IsNullOrEmpty(pod) || string.IsNullOrEmpty(url)) continue;
             if (!k8sProbeSeen.Add((ns!, pod!))) continue; // one probe per pod
             string? workload = null;
@@ -538,7 +548,7 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                 };
             }
             if (workload is null) continue;
-            probes.Add(new ProbeTarget { Entity = workload, Kind = "k8s", Host = "", Url = url! });
+            probes.Add(new ProbeTarget { Entity = workload, Kind = "k8s", Host = "", Url = HealthUrl(url!, "/ablstatus-health/backend") });
         }
 
         if (probes.Count > 0)
@@ -583,6 +593,9 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
     private static string HostDisplayName(string host) =>
         host.StartsWith("ableytner-", StringComparison.Ordinal) ? host["ableytner-".Length..] : host;
+
+    /// <summary>Joins the healthcheck label (the service's base URL) with its probe endpoint.</summary>
+    private static string HealthUrl(string baseUrl, string endpoint) => baseUrl.TrimEnd('/') + endpoint;
 
     private static double ToEpochSeconds(DateTime t) =>
         (t - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
