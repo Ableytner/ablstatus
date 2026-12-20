@@ -50,7 +50,7 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
                 ? Math.Clamp(upTicks / (double)expectedTicks * 100.0, 0, 100)
                 : null;
         bool HealthDown(string key) =>
-            latest.Health.TryGetValue(key, out var last) && last < healthCutoff;
+            latest.Health.TryGetValue(key, out var last) && last.FetchedAt < healthCutoff;
 
         // ---- hosts ----
         foreach (var (id, h) in latest.Hosts)
@@ -178,6 +178,14 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
             if (k.FsWriteBytes.HasValue)
             {
                 k8sMetrics.Add(Metric("fsWrite", "Disk write (5m avg)", "bps", k.FsWriteBytes, "B/s"));
+            }
+
+            // Health probe latency (ms). Only probed services have a heartbeat
+            // row; the card shows the latest probe, the chart the 5-min
+            // averages (null-filled across down periods).
+            if (latest.Health.TryGetValue(k8sHealthKey, out var k8sHealth) && k8sHealth.LatencyMs.HasValue)
+            {
+                k8sMetrics.Add(Metric("latency", "Latency", "ms", k8sHealth.LatencyMs, "ms"));
             }
 
             services.Add(new Service
@@ -314,6 +322,14 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
             if (d.FsWriteBytes.HasValue)
             {
                 dockerMetrics.Add(Metric("fsWrite", "Disk write (5m avg)", "bps", d.FsWriteBytes, "B/s"));
+            }
+
+            // Health probe latency (ms). Only probed services have a heartbeat
+            // row; the card shows the latest probe, the chart the 5-min
+            // averages (null-filled across down periods).
+            if (latest.Health.TryGetValue(dockerHealthKey, out var dockerHealth) && dockerHealth.LatencyMs.HasValue)
+            {
+                dockerMetrics.Add(Metric("latency", "Latency", "ms", dockerHealth.LatencyMs, "ms"));
             }
 
             services.Add(new Service

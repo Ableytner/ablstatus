@@ -320,19 +320,25 @@ public sealed class Store : IDisposable
             }
         }
 
-        // Latest successful heartbeat per identity (MAX(fetched_at)); the Reader
-        // decides "down" from staleness.
+        // Latest successful heartbeat per identity (rn = 1); the Reader
+        // decides "down" from staleness. The latest row's latency backs the
+        // detail page's latency stat card.
         foreach (var row in QueryRows<HealthRow>(db,
-                "SELECT entity, kind, host, MAX(fetched_at) FROM health GROUP BY entity, kind, host;",
+                "SELECT entity, kind, host, fetched_at, latency_ms FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY entity, kind, host ORDER BY fetched_at DESC) rn FROM health) WHERE rn = 1;",
                 r => new HealthRow
                 {
                     Entity = r.GetString(0),
                     Kind = r.GetString(1),
                     Host = r.IsDBNull(2) ? "" : r.GetString(2),
                     FetchedAt = ParseTs(r, 3),
+                    LatencyMs = r.GetDouble(4),
                 }))
         {
-            result.Health[HealthKey(row.Entity, row.Kind, row.Host)] = row.FetchedAt;
+            result.Health[HealthKey(row.Entity, row.Kind, row.Host)] = new HealthLatest
+            {
+                FetchedAt = row.FetchedAt,
+                LatencyMs = row.LatencyMs,
+            };
         }
 
         var cutoff = DateTime.UtcNow - eventWindow;
@@ -578,6 +584,26 @@ public sealed class Store : IDisposable
                         Value = reader.GetDouble(1),
                     });
                 }
+
+                if (target.NullFill)
+                {
+                    // Grid-fill: one point per 5-minute bucket from the bucket
+                    // containing `since` to the current bucket (inclusive).
+                    // Buckets the query didn't return are null points — a down
+                    // period on a latency series (no success row).
+                    var have = new HashSet<DateTime>(series.Points.Select(p => p.Timestamp));
+                    var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                    var first = epoch + TimeSpan.FromSeconds(Math.Floor((since.ToUniversalTime() - epoch).TotalSeconds / 300) * 300);
+                    var last = epoch + TimeSpan.FromSeconds(Math.Floor((DateTime.UtcNow - epoch).TotalSeconds / 300) * 300);
+                    for (var t = first; t <= last; t += TimeSpan.FromMinutes(5))
+                    {
+                        if (!have.Contains(t))
+                        {
+                            series.Points.Add(new MetricPoint { Timestamp = t, Value = null });
+                        }
+                    }
+                    series.Points.Sort((a, b) => a.Timestamp.CompareTo(b.Timestamp));
+                }
             }
         }
 
@@ -694,6 +720,13 @@ public sealed class Store : IDisposable
         public string EventWhere;
         /// <summary>Event type filter (for cumulative event series), or null for table series.</summary>
         public string? EventType;
+        /// <summary>
+        /// Grid-fill the 5-minute buckets between `since` and now with null
+        /// points where the table has no row (probe failure / down period).
+        /// Set only for latency series — every other series keeps the
+        /// connect-across-gaps behavior.
+        /// </summary>
+        public bool NullFill;
     }
 
     private static void AddTargetParams(SqliteCommand cmd, SeriesTarget t)
@@ -850,6 +883,37 @@ public sealed class Store : IDisposable
             {
                 target = TableTarget("tokens", "total_tokens", "name = $a", "$a", id);
                 return true;
+            }
+
+            // Latency (health probe round-trip, ms). Lives in the health table
+            // keyed by the probe identity — not the service tables — so it gets
+            // its own branch. NullFill: a bucket without a success row is a
+            // down period; the frontend breaks the line and bands it.
+            if (metric == "latency")
+            {
+                if (K8sExists(db, id))
+                {
+                    target = TableTarget("health", "latency_ms", "kind = 'k8s' AND entity = $a", "$a", id);
+                    target.NullFill = true;
+                    return true;
+                }
+                if (DockerExists(db, id))
+                {
+                    // Same disambiguation as DockerTarget, but the health
+                    // identity columns are (kind, host, entity).
+                    var plus = id.IndexOf('+');
+                    if (plus > 0)
+                    {
+                        target = TableTarget("health", "latency_ms", "kind = 'docker' AND host = $a AND entity = $b", "$a", id[..plus], "$b", id[(plus + 1)..]);
+                    }
+                    else
+                    {
+                        target = TableTarget("health", "latency_ms", "kind = 'docker' AND entity = $a", "$a", id);
+                    }
+                    target.NullFill = true;
+                    return true;
+                }
+                return false;
             }
 
             // Service-shaped series (k8s + docker). The frontend id is the bare
@@ -1167,7 +1231,8 @@ public sealed class LatestData
     public List<EventRow> Events { get; set; } = new();
     /// <summary>
     /// Latest successful health probe per identity (key "entity:kind:host" →
-    /// MAX(fetched_at)). The Reader decides "down" from a stale/absent heartbeat.
+    /// latest row: timestamp + latency). The Reader decides "down" from a
+    /// stale/absent heartbeat.
     /// </summary>
-    public Dictionary<string, DateTime> Health { get; set; } = new();
+    public Dictionary<string, HealthLatest> Health { get; set; } = new();
 }

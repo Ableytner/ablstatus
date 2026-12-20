@@ -173,15 +173,21 @@
       window.AblCharts.areaChart(box, points, { height: 200, unit: AblCharts.metricUnit(metric), color: colorFor(i), id: "grad-" + name, tip, yMax: metric && metric.format === "pct" ? 100 : undefined });
       const legend = document.getElementById("legend-" + name);
       if (legend && points.length) {
-        const now = points[points.length - 1].v;
-        const avg = points.reduce((a, b) => a + b.v, 0) / points.length;
-        const max = points.reduce((a, b) => Math.max(a, b.v), 0);
-        const label = AblCharts.metricLabel(metric);
-        legend.innerHTML = `
-          <span class="item"><span class="swatch" style="background:${colorFor(i)}"></span>${esc(label)}</span>
-          <span class="item">now <b class="mono">${AblCharts.fmtNum(now)}</b></span>
-          <span class="item">avg <b class="mono">${AblCharts.fmtNum(avg)}</b></span>
-          <span class="item">peak <b class="mono">${AblCharts.fmtNum(max)}</b></span>`;
+        // now/avg/peak over the known (non-null) values only; "now" is the
+        // last known value (the line breaks across down periods, so the last
+        // point may be null while the service is down).
+        const solid = points.filter((p) => p.v != null);
+        if (solid.length) {
+          const now = solid[solid.length - 1].v;
+          const avg = solid.reduce((a, b) => a + b.v, 0) / solid.length;
+          const max = solid.reduce((a, b) => Math.max(a, b.v), 0);
+          const label = AblCharts.metricLabel(metric);
+          legend.innerHTML = `
+            <span class="item"><span class="swatch" style="background:${colorFor(i)}"></span>${esc(label)}</span>
+            <span class="item">now <b class="mono">${AblCharts.fmtNum(now)}</b></span>
+            <span class="item">avg <b class="mono">${AblCharts.fmtNum(avg)}</b></span>
+            <span class="item">peak <b class="mono">${AblCharts.fmtNum(max)}</b></span>`;
+        }
       }
     } catch (e) {
       box.innerHTML = '<div class="empty">no data</div>';

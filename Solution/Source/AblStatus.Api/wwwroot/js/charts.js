@@ -118,7 +118,11 @@
     const padR = 14, padT = 14, padB = 26;
 
     container.innerHTML = "";
-    if (!points || points.length < 2) {
+    // A point may carry a null value (a grid-filled bucket with no data —
+    // a down period on a latency series). The line breaks across null runs
+    // and they are shaded as down-bands.
+    const solid = (points || []).filter((p) => p.v != null);
+    if (!points || points.length < 2 || solid.length < 2) {
       container.innerHTML = '<div class="empty">no data</div>';
       return;
     }
@@ -126,7 +130,7 @@
     const t0 = points[0].t, t1 = points[points.length - 1].t;
     const span = Math.max(1, t1 - t0);
     let vmin = Infinity, vmax = -Infinity;
-    for (const p of points) { if (p.v < vmin) vmin = p.v; if (p.v > vmax) vmax = p.v; }
+    for (const p of solid) { if (p.v < vmin) vmin = p.v; if (p.v > vmax) vmax = p.v; }
     if (opts.zeroBaseline !== false) vmin = Math.min(0, vmin);
     const sc = (opts.yMax != null)
       ? niceScale(0, Math.max(opts.yMax, vmax), 5)
@@ -181,10 +185,38 @@
       svg.appendChild(lbl);
     }
 
-    // area path
-    let d = `M ${x(points[0].t)} ${y(points[0].v)}`;
-    for (let i = 1; i < points.length; i++) d += ` L ${x(points[i].t)} ${y(points[i].v)}`;
-    const areaD = d + ` L ${x(t1)} ${y(yMin)} L ${x(t0)} ${y(yMin)} Z`;
+    // Maximal null runs (down periods), shaded as bands from the run's first
+    // bucket to the next solid point (or the right edge when the run ends the
+    // series). Drawn before the line so the line sits on top.
+    const nullRuns = [];
+    for (let i = 0; i < points.length; i++) {
+      if (points[i].v == null) {
+        let j = i;
+        while (j < points.length && points[j].v == null) j++;
+        nullRuns.push({ start: points[i].t, end: j < points.length ? points[j].t : t1 });
+        i = j - 1;
+      }
+    }
+    for (const r of nullRuns) {
+      svg.appendChild(el("rect", { class: "down-band", x: x(r.start), y: padT, width: Math.max(0, x(r.end) - x(r.start)), height: ih }));
+    }
+
+    // line + area paths, broken across null runs (no interpolation over gaps)
+    let d = "", areaD = "";
+    let run = [];
+    const closeRun = () => {
+      if (run.length === 0) return;
+      let seg = `M ${x(run[0].t)} ${y(run[0].v)}`;
+      for (let i = 1; i < run.length; i++) seg += ` L ${x(run[i].t)} ${y(run[i].v)}`;
+      d += seg + " ";
+      areaD += seg + ` L ${x(run[run.length - 1].t)} ${y(yMin)} L ${x(run[0].t)} ${y(yMin)} Z `;
+      run = [];
+    };
+    for (const p of points) {
+      if (p.v == null) closeRun();
+      else run.push(p);
+    }
+    closeRun();
     const gid = opts.id || "gradArea";
     svg.appendChild(el("path", { class: "area", d: areaD, fill: `url(#${gid})` }));
     svg.appendChild(el("path", { class: "line", d, stroke: opts.color || "#2f6fed" }));
@@ -220,9 +252,10 @@
 
     function nearest(clientX) {
       const u = toUser(clientX, 0).x;
-      // linear scan is fine for our sizes
-      let best = points[0], bd = Infinity;
-      for (const p of points) {
+      // linear scan is fine for our sizes; null points (down periods) are
+      // skipped so the crosshair snaps to the nearest known value
+      let best = solid[0], bd = Infinity;
+      for (const p of solid) {
         const dx = Math.abs(x(p.t) - u);
         if (dx < bd) { bd = dx; best = p; }
       }

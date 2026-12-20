@@ -124,6 +124,18 @@ public class HealthRow
 }
 
 /// <summary>
+/// Latest successful probe per identity (key "entity:kind:host" → this struct):
+/// the heartbeat timestamp (down-detection) and the probe latency that produced
+/// it (the detail page's latency stat card).
+/// </summary>
+public sealed class HealthLatest
+{
+    public DateTime FetchedAt { get; set; }
+    /// <summary>Probe round-trip time in milliseconds of the latest success.</summary>
+    public double? LatencyMs { get; set; }
+}
+
+/// <summary>
 /// One event (append-only; PK = entity + kind + host + occurred_at + type).
 /// counter: restart/recreate = delta count; scale = new targeted count
 /// (k8s spec / k3s node count); host-restart = 1.

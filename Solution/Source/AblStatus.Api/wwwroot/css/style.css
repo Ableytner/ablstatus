@@ -270,6 +270,9 @@ a.brand:hover { text-decoration: none; }
 /* fill/stroke colors are set per-chart as inline SVG attributes (unique
    gradient id + palette color); only structural styling lives here. */
 .chart .area { }
+/* Down-band: a shaded interval where the series has no data (null-filled
+   buckets — probe failures / down periods on the latency chart). */
+.chart .down-band { fill: var(--down); opacity: .12; }
 .chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .chart .hover-line { stroke: var(--text-3); stroke-width: 1; stroke-dasharray: 3 3; }
 .chart .hover-dot { fill: var(--accent); stroke: var(--dot-ring); stroke-width: 2; }

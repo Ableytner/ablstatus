@@ -6,9 +6,9 @@
   const REFRESH_MS = 30000;
 
   const STATUS_LABEL = {
-    up: "All systems operational",
-    degraded: "Partial degradation",
-    down: "Major outage",
+    up: "Operational",
+    degraded: "Degraded",
+    down: "Outage",
     unknown: "Unknown",
   };
   const STATUS_WORD = { up: "Operational", degraded: "Degraded", down: "Down", unknown: "Unknown" };

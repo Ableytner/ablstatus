@@ -9,7 +9,7 @@ public class MetricPoint
     public DateTime Timestamp { get; set; }
 
     [JsonPropertyName("v")]
-    public double Value { get; set; }
+    public double? Value { get; set; }
 }
 
 /// <summary>A named time series.</summary>
