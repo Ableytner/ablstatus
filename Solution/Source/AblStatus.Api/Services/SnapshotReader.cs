@@ -22,16 +22,16 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
     public Snapshot? Read()
     {
         // All retained events (full retention window) so the restart/scale
-        // cells can show a cumulative SUM(counter); the 1h "grace" is filtered
-        // below.
+        // cells can show a cumulative SUM(counter); the "grace" window is
+        // filtered below.
         var latest = store.ReadLatest(options.PruneAfterDuration);
         if (latest.Hosts.Count == 0 && latest.K8sServices.Count == 0 && latest.DockerServices.Count == 0
             && latest.Gpus.Count == 0 && latest.K3s is null)
             return null;
 
         var now = DateTime.UtcNow;
-        var graceCutoff = now - TimeSpan.FromHours(1);
-        // Only events within the last hour count toward the "degraded" grace.
+        var graceCutoff = now - options.RestartGraceDuration;
+        // Only events within the configured grace period count toward the "degraded" grace.
         var recentEvents = latest.Events.Where(e => e.OccurredAt >= graceCutoff).ToList();
         var services = new List<Service>();
         var hostActuals = new List<Metric>();
@@ -147,7 +147,7 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
             }
             else status = Status.Unknown;
 
-            // Grace: a restart or scale event within the last hour keeps it Degraded.
+            // Grace: a restart or scale event within the grace period keeps it Degraded.
             if (status == Status.Up && recentEvents.Any(e => e.Kind == "k8s" && e.Entity == id && e.Type is "restart" or "scale"))
                 status = Status.Degraded;
 
@@ -282,7 +282,7 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
             // "host · container" from it (svcDisplayName in app.js).
             var description = inst;
 
-            // Grace: a recreate event within the last hour keeps it Degraded.
+            // Grace: a recreate event within the grace period keeps it Degraded.
             // A stopped container drops out of cAdvisor, so there is no "down" state.
             var status = recentEvents.Any(e => e.Kind == "docker" && e.Entity == n && e.Host == inst && e.Type == "recreate")
                 ? Status.Degraded
@@ -295,7 +295,7 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
                 status = Status.Down;
 
             // The restarts cell is the cumulative recreate count (all retained
-            // events, not just the last hour).
+            // events, not just the grace period).
             var restarts = latest.Events.Where(e => e.Kind == "docker" && e.Entity == n && e.Host == inst && e.Type == "recreate").Sum(e => (double)e.Counter);
 
             var dockerMetrics = new List<Metric>

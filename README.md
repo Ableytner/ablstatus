@@ -76,6 +76,7 @@ these environment variables taking precedence:
 |---|---|---|
 | `ABLSTATUS_INTERVAL` | `30s` | How often the collector refreshes the snapshot. |
 | `ABLSTATUS_PRUNE_AFTER` | `7d` | Delete metric points older than this. The dashboard's rolling windows (uptime, restart counters, energy card, chart range buttons) span exactly this duration. Must be at least `24h` — the app refuses to start otherwise. |
+| `ABLSTATUS_RESTART_GRACE` | `1h` | How long a service stays `degraded` after a detected restart/scale (k8s) or recreate (docker) event. |
 | `ABLSTATUS_PROMETHEUS_URL` | `` | Prometheus-compatible query endpoint. |
 
 The SQLite database path is hard-coded to `/data/ablstatus.db` (the container's
@@ -194,8 +195,8 @@ System-level metrics (the overview stat cards + activity chart) are
 
 Service status is derived from the metric values (e.g. a deployment is
 `degraded` when `restarts > 0`), not from a separate health probe. A
-container shows `degraded` for 1h after a detected restart, mirroring the
-k8s grace rule.
+container shows `degraded` for `ABLSTATUS_RESTART_GRACE` (default 1h) after a
+detected restart, mirroring the k8s grace rule.
 
 **History.** Nothing is seeded retroactively: charts start empty and fill up
 from the first tick, with one point per metric persisted at the current

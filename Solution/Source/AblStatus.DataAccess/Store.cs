@@ -254,8 +254,8 @@ public sealed class Store : IDisposable
 
     /// <summary>
     /// Reads the latest tick row per identity from every table, plus all events
-    /// within the last <paramref name="eventWindow"/> (for the 1h grace and the
-    /// restart/scale cells). Returns an empty <see cref="LatestData"/> when
+    /// within the last <paramref name="eventWindow"/> (for the restart grace and
+    /// the restart/scale cells). Returns an empty <see cref="LatestData"/> when
     /// nothing has been persisted yet.
     /// </summary>
     public LatestData ReadLatest(TimeSpan eventWindow)

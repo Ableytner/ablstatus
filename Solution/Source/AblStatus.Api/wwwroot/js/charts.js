@@ -185,15 +185,13 @@
       svg.appendChild(lbl);
     }
 
-    // Maximal null runs (down periods), shaded as bands from the run's first
-    // bucket to the next solid point (or the right edge when the run ends the
-    // series). Drawn before the line so the line sits on top.
+    // Maximal null runs (down periods), shaded as bands.
     const nullRuns = [];
     for (let i = 0; i < points.length; i++) {
       if (points[i].v == null) {
         let j = i;
         while (j < points.length && points[j].v == null) j++;
-        nullRuns.push({ start: points[i].t, end: j < points.length ? points[j].t : t1 });
+        nullRuns.push({ start: i > 0 ? points[i - 1].t : t0, end: j < points.length ? points[j].t : t1 });
         i = j - 1;
       }
     }

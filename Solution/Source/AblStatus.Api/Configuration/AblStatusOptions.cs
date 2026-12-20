@@ -20,8 +20,12 @@ public sealed class AblStatusOptions
     /// <summary>Retention for metric history, e.g. "7d".</summary>
     public string PruneAfter { get; set; } = "7d";
 
+    /// <summary>Grace period after a restart/scale/recreate event during which the service stays degraded, e.g. "1h".</summary>
+    public string RestartGrace { get; set; } = "1h";
+
     public TimeSpan IntervalDuration => ParseDuration(Interval, TimeSpan.FromSeconds(30));
     public TimeSpan PruneAfterDuration => ParseDuration(PruneAfter, TimeSpan.FromDays(7));
+    public TimeSpan RestartGraceDuration => ParseDuration(RestartGrace, TimeSpan.FromHours(1));
 
     /// <summary>
     /// Fails fast on invalid configuration: the dashboard renders a fixed 24h
@@ -47,6 +51,7 @@ public sealed class AblStatusOptions
         o.PrometheusUrl = Env("ABLSTATUS_PROMETHEUS_URL") ?? o.PrometheusUrl;
         o.Interval = Env("ABLSTATUS_INTERVAL") ?? o.Interval;
         o.PruneAfter = Env("ABLSTATUS_PRUNE_AFTER") ?? o.PruneAfter;
+        o.RestartGrace = Env("ABLSTATUS_RESTART_GRACE") ?? o.RestartGrace;
 
         return o;
     }
