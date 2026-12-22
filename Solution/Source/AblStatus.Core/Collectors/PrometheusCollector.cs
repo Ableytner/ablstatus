@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using AblStatus.DataAccess;
 using AblStatus.DataAccess.Models;
+using Microsoft.Extensions.Logging;
 
 namespace AblStatus.Core.Collectors;
 
@@ -15,12 +16,18 @@ namespace AblStatus.Core.Collectors;
 /// recreates, scales, host restarts) are computed here by comparing the current
 /// fetch against the previous stored state.
 /// </summary>
-public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store store, ActiveServices activeServices) : ICollector
+public sealed class PrometheusCollector(
+    HttpClient http,
+    string baseUrl,
+    Store store,
+    ActiveServices activeServices,
+    ILogger<PrometheusCollector> logger) : ICollector
 {
     private readonly HttpClient _http = http;
     private readonly string _baseUrl = baseUrl.TrimEnd('/');
     private readonly Store _store = store;
     private readonly ActiveServices _activeServices = activeServices;
+    private readonly ILogger<PrometheusCollector> _logger = logger;
     // Dedicated probe client: a hard 1 s timeout so a hung endpoint can't stall the tick.
     private readonly HttpClient _probeHttp = new() { Timeout = TimeSpan.FromSeconds(1) };
 
@@ -86,10 +93,18 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         // between ticks (the durable baseline lives in the previous row's fetched_at).
         var contStartQ = QueryAsync("container_start_time_seconds{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\"}", ct);
 
-        // Healthcheck discovery: `healthcheck.ablstatus.url` surfaces in cAdvisor as
-        // `container_label_healthcheck_ablstatus_url` (dots → underscores) on both jobs.
-        var contHealthQ = QueryAsync("container_memory_working_set_bytes{job=~\"cadvisor-docker(-fith)?\", id=~\".system.slice.docker-.*\", container_label_healthcheck_ablstatus_url!=\"\"}", ct);
-        var podHealthQ = QueryAsync("container_memory_working_set_bytes{job=\"kubelet-cadvisor\", id=~\".*pod[0-9a-f_]{36}.slice$\", container_label_healthcheck_ablstatus_url!=\"\"}", ct);
+        // Healthcheck discovery: a container/pod is probed when it carries either
+        // `healthcheck.ablstatus.url` (base URL, suffix appended) or
+        // `healthcheck.ablstatus.fullurl` (complete URL, probed as-is).
+        // Docker: cAdvisor surfaces container labels as `container_label_*`
+        // (dots → underscores). Kubernetes: kube-state-metrics exports pod
+        // annotations as `kube_pod_annotations` (opt-in via
+        // --metric-annotations-allowlist); each allowed annotation is a label
+        // `annotation_<key>` (dots → underscores), value 1.
+        var contHealthQ = QueryAsync(HealthDiscoveryQuery("job=~\"cadvisor-docker(-fith)?\"", "id=~\".system.slice.docker-.*\""), ct);
+        var podHealthQ = QueryAsync(
+            "kube_pod_annotations{annotation_healthcheck_ablstatus_url!=\"\"}" +
+            " or kube_pod_annotations{annotation_healthcheck_ablstatus_fullurl!=\"\"}", ct);
 
         await Task.WhenAll(
             hostsQ, hostCpuQ, hostRamQ, hostDiskQ, hostCpuCoresQ, hostCpuTotalQ, hostRamTotalQ, hostRamUsedQ, hostDiskTotalQ, hostDiskUsedQ, hostBootQ,
@@ -500,44 +515,64 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         }
 
         // ---- health probes (success heartbeats only) ----
-        // Probe each labelled container/pod (1 s timeout, 2xx = up) and persist a
-        // heartbeat row per success. The Reader decides "down" from a stale/absent
-        // heartbeat — nothing is written on failure.
+        // Probe each labelled container/pod (1 s timeout) and persist a heartbeat
+        // row per success. "Success" is whatever the target's expectedstatus allows
+        // (default 2xx). The Reader decides "down" from a stale/absent heartbeat —
+        // nothing is written on failure.
         var probes = new List<ProbeTarget>();
 
         // docker: one probe per labelled container. A sidecar (mtls-sidecar-<name>)
         // fronts <name> and serves both health endpoints, so it yields two
         // heartbeats: one for the sidecar itself and one for the backend it
-        // fronts (entity = the name without the sidecar prefix).
+        // fronts (entity = the name without the sidecar prefix). The fullurl label
+        // bypasses this: a sidecar carrying fullurl is probed once, as a normal
+        // service (no backend entity).
         const string SidecarPrefix = "mtls-sidecar-";
         foreach (var r in contHealth)
         {
             var inst = r.Labels.GetValueOrDefault("instance");
             var name = r.Labels.GetValueOrDefault("name");
             var url = r.Labels.GetValueOrDefault("container_label_healthcheck_ablstatus_url");
-            if (string.IsNullOrEmpty(inst) || string.IsNullOrEmpty(name) || string.IsNullOrEmpty(url)) continue;
+            var fullurl = r.Labels.GetValueOrDefault("container_label_healthcheck_ablstatus_fullurl");
+            if (string.IsNullOrEmpty(inst) || string.IsNullOrEmpty(name)) continue;
+
+            var expectedStatus = ParseExpectedStatus(r.Labels.GetValueOrDefault("container_label_healthcheck_ablstatus_expectedstatus"), name!, _logger);
+
+            if (!string.IsNullOrEmpty(fullurl))
+            {
+                if (!string.IsNullOrEmpty(url))
+                    _logger.LogWarning("healthcheck: container '{Name}' sets both healthcheck.ablstatus.url and healthcheck.ablstatus.fullurl; undefined behavior, probing fullurl only", name);
+                if (!TryValidateFullUrl(fullurl!, name!, _logger)) continue;
+                probes.Add(new ProbeTarget { Entity = name!, Kind = "docker", Host = inst!, Url = fullurl!, ExpectedStatus = expectedStatus });
+                continue;
+            }
+
+            if (string.IsNullOrEmpty(url)) continue;
+
             if (name!.StartsWith(SidecarPrefix, StringComparison.Ordinal))
             {
-                probes.Add(new ProbeTarget { Entity = name!, Kind = "docker", Host = inst!, Url = HealthUrl(url!, "/ablstatus-health/sidecar") });
-                probes.Add(new ProbeTarget { Entity = name![SidecarPrefix.Length..], Kind = "docker", Host = inst!, Url = HealthUrl(url!, "/ablstatus-health/backend") });
+                probes.Add(new ProbeTarget { Entity = name!, Kind = "docker", Host = inst!, Url = HealthUrl(url!, "/ablstatus-health/sidecar"), ExpectedStatus = expectedStatus });
+                probes.Add(new ProbeTarget { Entity = name![SidecarPrefix.Length..], Kind = "docker", Host = inst!, Url = HealthUrl(url!, "/ablstatus-health/backend"), ExpectedStatus = expectedStatus });
             }
             else
             {
-                probes.Add(new ProbeTarget { Entity = name!, Kind = "docker", Host = inst!, Url = HealthUrl(url!, "/ablstatus-health/backend") });
+                probes.Add(new ProbeTarget { Entity = name!, Kind = "docker", Host = inst!, Url = HealthUrl(url!, "/ablstatus-health/backend"), ExpectedStatus = expectedStatus });
             }
         }
 
-        // k8s: probe every labelled pod (one per pod). All pods of a workload share
-        // the same identity (entity = workload, host = ''), so the workload is "up"
-        // when at least one replica answered. Join pod → workload via kube_pod_info.
+        // k8s: probe every pod carrying a healthcheck annotation (one per pod). All
+        // pods of a workload share the same identity (entity = workload, host =
+        // ''), so the workload is "up" when at least one replica answered. Join
+        // pod → workload via kube_pod_info. The fullurl annotation is probed as-is
+        // (no suffix); bare pods without a workload owner are not probed.
         var k8sProbeSeen = new HashSet<(string, string)>();
         foreach (var r in podHealth)
         {
             var ns = r.Labels.GetValueOrDefault("namespace");
             var pod = r.Labels.GetValueOrDefault("pod");
-            var url = r.Labels.GetValueOrDefault("container_label_healthcheck_ablstatus_url");
-            if (string.IsNullOrEmpty(ns) || string.IsNullOrEmpty(pod) || string.IsNullOrEmpty(url)) continue;
+            if (string.IsNullOrEmpty(ns) || string.IsNullOrEmpty(pod)) continue;
             if (!k8sProbeSeen.Add((ns!, pod!))) continue; // one probe per pod
+
             string? workload = null;
             if (podWorkload.TryGetValue(pod!, out var w))
             {
@@ -549,7 +584,29 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                 };
             }
             if (workload is null) continue;
-            probes.Add(new ProbeTarget { Entity = workload, Kind = "k8s", Host = "", Url = HealthUrl(url!, "/ablstatus-health/backend") });
+
+            var url = r.Labels.GetValueOrDefault("annotation_healthcheck_ablstatus_url");
+            var fullurl = r.Labels.GetValueOrDefault("annotation_healthcheck_ablstatus_fullurl");
+            var expectedStatus = ParseExpectedStatus(r.Labels.GetValueOrDefault("annotation_healthcheck_ablstatus_expectedstatus"), pod!, _logger);
+
+            string probeUrl;
+            if (!string.IsNullOrEmpty(fullurl))
+            {
+                if (!string.IsNullOrEmpty(url))
+                    _logger.LogWarning("healthcheck: pod '{Pod}' sets both healthcheck.ablstatus.url and healthcheck.ablstatus.fullurl; undefined behavior, probing fullurl only", pod);
+                if (!TryValidateFullUrl(fullurl!, pod!, _logger)) continue;
+                probeUrl = fullurl!;
+            }
+            else if (!string.IsNullOrEmpty(url))
+            {
+                probeUrl = HealthUrl(url!, "/ablstatus-health/backend");
+            }
+            else
+            {
+                continue; // neither annotation set
+            }
+
+            probes.Add(new ProbeTarget { Entity = workload, Kind = "k8s", Host = "", Url = probeUrl, ExpectedStatus = expectedStatus });
         }
 
         if (probes.Count > 0)
@@ -564,14 +621,14 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
                     var sw = Stopwatch.StartNew();
                     using var resp = await _probeHttp.GetAsync(p.Url, cts.Token);
                     sw.Stop();
-                    if (resp.IsSuccessStatusCode) // 2xx = up
+                    if (IsExpectedStatus((int)resp.StatusCode, p.ExpectedStatus)) // expected status = up
                     {
                         return new HealthRow { Entity = p.Entity, Kind = p.Kind, Host = p.Host, FetchedAt = now, LatencyMs = sw.Elapsed.TotalMilliseconds };
                     }
                 }
                 catch (Exception)
                 {
-                    // Timeout / connection error / non-2xx → down (no row written).
+                    // Timeout / connection error / unexpected status → down (no row written).
                 }
                 return null;
             }).ToList();
@@ -602,6 +659,77 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
 
     /// <summary>Joins the healthcheck label (the service's base URL) with its probe endpoint.</summary>
     private static string HealthUrl(string baseUrl, string endpoint) => baseUrl.TrimEnd('/') + endpoint;
+
+    /// <summary>
+    /// Discovery query for health-probed docker containers: those carrying either
+    /// <c>healthcheck.ablstatus.url</c> or <c>healthcheck.ablstatus.fullurl</c>
+    /// (cAdvisor exposes container labels as <c>container_label_*</c>, dots →
+    /// underscores). Kubernetes pods are discovered separately via
+    /// <c>kube_pod_annotations</c>.
+    /// </summary>
+    private static string HealthDiscoveryQuery(string jobMatcher, string idMatcher) =>
+        "container_memory_working_set_bytes{" + jobMatcher + ", " + idMatcher + ", container_label_healthcheck_ablstatus_url!=\"\"}"
+        + " or "
+        + "container_memory_working_set_bytes{" + jobMatcher + ", " + idMatcher + ", container_label_healthcheck_ablstatus_fullurl!=\"\"}";
+
+    /// <summary>All codes in the <paramref name="prefix"/> hundred (e.g. 2 → 200-299).</summary>
+    private static HashSet<int> BuildHundred(int prefix)
+    {
+        var set = new HashSet<int>(100);
+        for (int i = 0; i < 100; i++) set.Add(prefix * 100 + i);
+        return set;
+    }
+
+    private static readonly HashSet<int> DefaultExpectedStatus = BuildHundred(2);
+
+    /// <summary>
+    /// Parses a <c>healthcheck.ablstatus.expectedstatus</c> label value into the set
+    /// of status codes that count as "up". Tokens are comma-separated exact codes
+    /// (<c>401</c>) or hundred wildcards (<c>2xx</c>). Empty/absent → 2xx. Malformed
+    /// tokens are logged and ignored; if nothing valid remains, falls back to 2xx.
+    /// </summary>
+    private static HashSet<int> ParseExpectedStatus(string? value, string entity, ILogger logger)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return DefaultExpectedStatus;
+
+        var accepted = new HashSet<int>();
+        foreach (var token in value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (token.Length == 3 && char.IsAsciiDigit(token[0]) && token[1] == 'x' && token[2] == 'x')
+            {
+                foreach (var code in BuildHundred(token[0] - '0')) accepted.Add(code);
+            }
+            else if (token.Length == 3 && char.IsAsciiDigit(token[0]) && char.IsAsciiDigit(token[1]) && char.IsAsciiDigit(token[2]))
+            {
+                accepted.Add(int.Parse(token, CultureInfo.InvariantCulture));
+            }
+            else
+            {
+                logger.LogWarning("healthcheck: entity '{Entity}' expectedstatus token '{Token}' is not a valid code or Nxx wildcard; ignoring it", entity, token);
+            }
+        }
+
+        if (accepted.Count == 0)
+        {
+            logger.LogWarning("healthcheck: entity '{Entity}' expectedstatus '{Value}' has no valid codes; falling back to 2xx", entity, value);
+            return DefaultExpectedStatus;
+        }
+        return accepted;
+    }
+
+    private static bool IsExpectedStatus(int code, HashSet<int> accepted) => accepted.Contains(code);
+
+    /// <summary>Validates a fullurl label value is an absolute http(s) URL; logs and returns false otherwise.</summary>
+    private static bool TryValidateFullUrl(string url, string entity, ILogger logger)
+    {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        {
+            return true;
+        }
+        logger.LogWarning("healthcheck: entity '{Entity}' fullurl '{Url}' is not a valid absolute http(s) URL; skipping probe", entity, url);
+        return false;
+    }
 
     private static double ToEpochSeconds(DateTime t) =>
         (t - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
@@ -729,5 +857,6 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         public string Kind { get; init; } = "";
         public string Host { get; init; } = "";
         public string Url { get; init; } = "";
+        public HashSet<int> ExpectedStatus { get; init; } = DefaultExpectedStatus;
     }
 }

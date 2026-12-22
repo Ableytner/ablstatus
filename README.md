@@ -280,25 +280,40 @@ visible rather than silently showing old green.
 
 ---
 
-## Healthchecks (container labels)
+## Healthchecks (labels / annotations)
 
-Services opt into active health probing with a single container label. The
-collector discovers every labelled container/pod through cAdvisor, probes it
-once per tick, and stores a heartbeat per success — that heartbeat drives the
-service's `down` detection, its rolling uptime % and its latency metric.
+Services opt into active health probing with a healthcheck key: a **container
+label** for docker, a **pod annotation** for Kubernetes — K8s label values may
+not contain the `:` and `/` a URL needs, so annotations (arbitrary strings) are
+used there. The collector discovers every labelled container / annotated pod,
+probes it once per tick, and stores a heartbeat per success — that heartbeat
+drives the service's `down` detection, its rolling uptime % and its latency
+metric.
 
-### The label
+### The healthcheck keys
 
-| | |
-|---|---|
-| Label key | `healthcheck.ablstatus.url` |
-| Label value | the service's **base URL** — scheme + host (optionally port), no path, e.g. `https://jellyfin.example` or `http://10.0.0.5:8096` |
+| Key | Value | Purpose |
+|---|---|---|
+| `healthcheck.ablstatus.url` | the service's **base URL** — scheme + host (optionally port), no path, e.g. `https://jellyfin.example` or `http://10.0.0.5:8096` | The collector appends `/ablstatus-health/backend` (or the sidecar endpoints) to it. |
+| `healthcheck.ablstatus.fullurl` | a **complete** URL including subpath, e.g. `https://couchdb.example/_up` | Probed **as-is** — nothing is appended. Takes precedence over `url` and bypasses the sidecar dual-probe (a sidecar carrying `fullurl` is probed once, as a normal service). |
+| `healthcheck.ablstatus.expectedstatus` | comma-separated status codes / `Nxx` wildcards, e.g. `401` or `2xx,404` | Which response codes count as "up". Defaults to `2xx` when absent. Malformed tokens are logged and ignored; if nothing valid remains it falls back to `2xx`. |
 
-cAdvisor exposes container labels with a `container_label_` prefix and
-converts dots to underscores, so the label is discovered in Prometheus as
-`container_label_healthcheck_ablstatus_url` (on both the docker and the
-kubelet cAdvisor jobs — a container/pod without the label is simply not
-probed).
+A container/pod is probed when it carries `url` **or** `fullurl`;
+`expectedstatus` alone does not trigger a probe. Setting both `url` and
+`fullurl` is undefined behavior — the collector logs a warning and probes
+`fullurl` only.
+
+How the keys reach Prometheus differs per platform:
+
+- **Docker** — cAdvisor exposes container labels with a `container_label_`
+  prefix (dots → underscores), so they appear as
+  `container_label_healthcheck_ablstatus_url` etc. on the docker cAdvisor job.
+- **Kubernetes** — annotations are only exported when opted in. Add the keys to
+  kube-state-metrics' `--metric-annotations-allowlist` (e.g.
+  `pods=[healthcheck.ablstatus.fullurl,healthcheck.ablstatus.expectedstatus]`)
+  and they surface as `kube_pod_annotations` series with one label per allowed
+  annotation: `annotation_healthcheck_ablstatus_fullurl` etc. (dots →
+  underscores). Without the allowlist entry the pod is simply not probed.
 
 **Docker** — labels are fixed at container creation, so a recreate is needed:
 
@@ -307,18 +322,24 @@ services:
   jellyfin:
     labels:
       healthcheck.ablstatus.url: "https://jellyfin.example"
+  couchdb:
+    labels:
+      healthcheck.ablstatus.fullurl: "https://couchdb.example/_up"
+      healthcheck.ablstatus.expectedstatus: "401"
 ```
 
-**Kubernetes** — put it on the pod template's labels; a rollout is needed:
+**Kubernetes** — put them on the pod template's **annotations** (not labels —
+label values reject URLs); a rollout is needed:
 
 ```yaml
-      labels:
-        healthcheck.ablstatus.url: "https://app.example"
+      annotations:
+        healthcheck.ablstatus.fullurl: "https://couchdb.example/_up"
+        healthcheck.ablstatus.expectedstatus: "401"
 ```
 
 ### What the service must serve
 
-The collector appends the probe path to the label value:
+With `url`, the collector appends the probe path to the base URL:
 
 | Probed entity | Endpoint |
 |---|---|
@@ -326,22 +347,35 @@ The collector appends the probe path to the label value:
 | `mtls-sidecar-<name>` container | `/ablstatus-health/sidecar` (the sidecar itself) **and** `/ablstatus-health/backend` (the backend it fronts, reported as entity `<name>`) |
 | Kubernetes pod | `<base-url>/ablstatus-health/backend` |
 
-The endpoint must answer **2xx within 1 s** (the probe timeout). Any other
-status, connection error or timeout silently writes no heartbeat for that
-tick — nothing is persisted on failure.
+With `fullurl`, the collector probes that exact URL — the service does **not**
+need to serve `/ablstatus-health/*`. This is the option for services that can't
+expose an unauthenticated health endpoint (e.g. CouchDB, which answers `401` to
+every unauthenticated request, including `/_up`): point `fullurl` at any real
+endpoint and set `expectedstatus` to the code that proves the service is
+answering — CouchDB's `401` means "up", while a connection error or a 5xx from
+the proxy still means "down".
+
+The endpoint must answer with an **expected status within 1 s** (the probe
+timeout) — `2xx` by default, or whatever `expectedstatus` allows. Any other
+status, connection error or timeout silently writes no heartbeat for that tick —
+nothing is persisted on failure.
 
 ### How detection and status work
 
-1. **Discovery** — every tick the collector queries cAdvisor for containers
-   with a non-empty `container_label_healthcheck_ablstatus_url`:
-   - **docker**: `job=~"cadvisor-docker(-fith)?"` — one probe per labelled
-     container, keyed by container name + host instance.
-   - **kubernetes**: `job="kubelet-cadvisor"` — one probe per labelled pod,
+1. **Discovery** — every tick the collector queries Prometheus:
+   - **docker**: cAdvisor for containers with a non-empty
+     `container_label_healthcheck_ablstatus_url` **or**
+     `container_label_healthcheck_ablstatus_fullurl`
+     (`job=~"cadvisor-docker(-fith)?"`) — one probe per labelled container,
+     keyed by container name + host instance.
+   - **kubernetes**: `kube_pod_annotations` for pods with a non-empty
+     `annotation_healthcheck_ablstatus_url` **or**
+     `annotation_healthcheck_ablstatus_fullurl` — one probe per annotated pod,
      but the identity is the **owning workload** (deployment/statefulset,
      resolved via `kube_pod_info`), so the workload is up as soon as any
      replica answers. Bare pods without a workload owner are not probed.
-2. **Probing** — plain `GET` with a hard 1 s timeout; 2xx = up. Only
-   successes become heartbeat rows (with the measured latency).
+2. **Probing** — plain `GET` with a hard 1 s timeout; an expected status = up.
+   Only successes become heartbeat rows (with the measured latency).
 3. **Status** — a probed service is forced `down` when its last successful
    heartbeat is older than two collection intervals (default 60 s),
    overriding the metric-derived status. It also gains a rolling **uptime %**
@@ -357,14 +391,19 @@ tick — nothing is persisted on failure.
 
 1. Serve `GET <base-url>/ablstatus-health/backend` returning 200 while the
    service is ready (plus `/ablstatus-health/sidecar` if it is an
-   `mtls-sidecar-*` container).
-2. Set `healthcheck.ablstatus.url` on the container (compose `labels:`) or
-   pod (template `labels:`), then recreate/rollout so cAdvisor picks the
-   label up.
-3. Make sure the base URL is reachable from the ablstatus host.
+   `mtls-sidecar-*` container) — **or**, if the service can't expose an
+   unauthenticated health endpoint, pick any real endpoint and use `fullurl`
+   + `expectedstatus` instead.
+2. Set the key(s) on the container (compose `labels:`) or pod (template
+   `annotations:` — Kubernetes label values can't hold a URL), then
+   recreate/rollout. On Kubernetes the keys must also be in kube-state-metrics'
+   `--metric-annotations-allowlist`, or they never reach Prometheus.
+3. Make sure the URL is reachable from the ablstatus host.
 4. Verify: the service page gains an uptime % and a latency card, and
-   Prometheus has `container_label_healthcheck_ablstatus_url!=""` for the
-   container/pod.
+   Prometheus carries the key for the container/pod —
+   `container_label_healthcheck_ablstatus_url!=""` (docker) or a
+   `kube_pod_annotations` series with an `annotation_healthcheck_ablstatus_*`
+   label (kubernetes).
 
 ---
 

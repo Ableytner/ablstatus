@@ -36,7 +36,8 @@ public class Program
             sp.GetRequiredService<IHttpClientFactory>().CreateClient("prometheus"),
             options.PrometheusUrl,
             sp.GetRequiredService<Store>(),
-            sp.GetRequiredService<ActiveServices>()));
+            sp.GetRequiredService<ActiveServices>(),
+            sp.GetRequiredService<ILogger<PrometheusCollector>>()));
         builder.Services.AddHostedService<CollectorService>();
         builder.Services.AddHostedService<PruneService>();
 
