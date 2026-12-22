@@ -326,6 +326,8 @@
       if (cfg.pctOf) {
         const tot = byName[cfg.pctOf] || [];
         points = points.map((p) => {
+          // Null points (missing buckets) stay null — don't divide them.
+          if (p.v == null) return { t: p.t, v: null };
           const q = nearestIn(tot, p.t);
           return { t: p.t, v: q && q.v ? p.v * 100 / q.v : p.v };
         });
@@ -336,12 +338,17 @@
       AblCharts.areaChart(box, points, { height: cfg.height, fmt: f.fmt, axisFmt: f.axis, id: cfg.gradId || "gradArea", tip, yMax: f === FMT.pct ? 100 : undefined });
       const legend = document.getElementById(cfg.legend);
       if (legend) {
-        const last = points.length ? points[points.length - 1].v : 0;
-        const avg = points.length ? points.reduce((a, b) => a + b.v, 0) / points.length : 0;
-        legend.innerHTML = `
-          <span class="item"><span class="swatch" style="background:var(--accent)"></span>${esc(AblCharts.metricLabel(metric))}</span>
-          <span class="item">now <b class="mono">${f.fmt(last)}</b></span>
-          <span class="item">avg <b class="mono">${f.fmt(avg)}</b></span>`;
+        // now/avg over the known (non-null) values only — the line breaks
+        // across missing-metric periods, so the last point may be null.
+        const solid = points.filter((p) => p.v != null);
+        if (solid.length) {
+          const last = solid[solid.length - 1].v;
+          const avg = solid.reduce((a, b) => a + b.v, 0) / solid.length;
+          legend.innerHTML = `
+            <span class="item"><span class="swatch" style="background:var(--accent)"></span>${esc(AblCharts.metricLabel(metric))}</span>
+            <span class="item">now <b class="mono">${f.fmt(last)}</b></span>
+            <span class="item">avg <b class="mono">${f.fmt(avg)}</b></span>`;
+        }
       }
     } catch (e) {
       box.innerHTML = '<div class="empty">chart unavailable</div>';

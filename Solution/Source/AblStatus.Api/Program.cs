@@ -5,6 +5,7 @@ using AblStatus.Api.Services;
 using AblStatus.Core.Collectors;
 using AblStatus.DataAccess;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.StaticFiles;
 
 public class Program
 {
@@ -73,7 +74,10 @@ public class Program
         });
 
         app.UseDefaultFiles();
-        app.UseStaticFiles();
+        app.UseStaticFiles(new StaticFileOptions
+        {
+            OnPrepareResponse = (ctx) => ctx.Context.Response.Headers.CacheControl = "no-cache",
+        });
 
         // SPA routes.
         var wwwroot = Path.Combine(app.Environment.ContentRootPath, "wwwroot");

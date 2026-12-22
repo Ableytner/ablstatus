@@ -260,9 +260,12 @@
       return best;
     }
     // Nearest point of an arbitrary series to a time (for parallel tip series).
+    // Null points (missing buckets) are skipped, like the main line's hover,
+    // so a tip formatter never receives a null value.
     function nearestIn(pts, t) {
       let best = null, bd = Infinity;
       for (const p of pts) {
+        if (p.v == null) continue;
         const dx = Math.abs(p.t - t);
         if (dx < bd) { bd = dx; best = p; }
       }
@@ -352,7 +355,9 @@
     const padR = 14, padT = 14, padB = 26;
 
     container.innerHTML = "";
-    const all = (series || []).filter((s) => s.points && s.points.length >= 2);
+    // A point may carry a null value (a grid-filled bucket with no data — a
+    // missing-metric period). Series need at least two known points to draw.
+    const all = (series || []).filter((s) => s.points && s.points.filter((p) => p.v != null).length >= 2);
     if (all.length === 0) {
       container.innerHTML = '<div class="empty">no data</div>';
       return;
@@ -363,6 +368,7 @@
       for (const p of s.points) {
         if (p.t < t0) t0 = p.t;
         if (p.t > t1) t1 = p.t;
+        if (p.v == null) continue;
         if (p.v < vmin) vmin = p.v;
         if (p.v > vmax) vmax = p.v;
       }
@@ -412,11 +418,44 @@
       svg.appendChild(lbl);
     }
 
-    // one line per series
+    // Down-bands: maximal runs of buckets where every series is missing (a
+    // null point or no point at all) — the overlay equivalent of areaChart's
+    // null-run shading. The band spans from the last known bucket before the
+    // run to the first known one after (the domain edges when a run touches
+    // them), same convention as areaChart.
+    const tsAll = [...new Set(all.flatMap((s) => s.points.map((p) => p.t)))].sort((a, b) => a - b);
+    const knownTs = new Set();
     for (const s of all) {
-      let d = `M ${x(s.points[0].t)} ${y(s.points[0].v)}`;
-      for (let i = 1; i < s.points.length; i++) d += ` L ${x(s.points[i].t)} ${y(s.points[i].v)}`;
-      svg.appendChild(el("path", { class: "line", d, stroke: s.color || "#2f6fed", "stroke-width": 1.5 }));
+      for (const p of s.points) if (p.v != null) knownTs.add(p.t);
+    }
+    let mi = 0;
+    while (mi < tsAll.length) {
+      if (knownTs.has(tsAll[mi])) { mi++; continue; }
+      let mj = mi;
+      while (mj < tsAll.length && !knownTs.has(tsAll[mj])) mj++;
+      const start = mi > 0 ? tsAll[mi - 1] : tsAll[0];
+      const end = mj < tsAll.length ? tsAll[mj] : tsAll[tsAll.length - 1];
+      svg.appendChild(el("rect", { class: "down-band", x: x(start), y: padT, width: Math.max(0, x(end) - x(start)), height: ih }));
+      mi = mj;
+    }
+
+    // one line per series, broken across null runs (no interpolation over gaps)
+    for (const s of all) {
+      let d = "";
+      let run = [];
+      const closeRun = () => {
+        if (run.length === 0) return;
+        let seg = `M ${x(run[0].t)} ${y(run[0].v)}`;
+        for (let i = 1; i < run.length; i++) seg += ` L ${x(run[i].t)} ${y(run[i].v)}`;
+        d += seg + " ";
+        run = [];
+      };
+      for (const p of s.points) {
+        if (p.v == null) closeRun();
+        else run.push(p);
+      }
+      closeRun();
+      if (d) svg.appendChild(el("path", { class: "line", d, stroke: s.color || "#2f6fed", "stroke-width": 1.5 }));
     }
 
     const hoverLine = el("line", { class: "hover-line", x1: 0, y1: padT, x2: 0, y2: padT + ih, visibility: "hidden" });
@@ -442,11 +481,14 @@
       };
     }
 
-    // value of a series (or a bare points array) at the nearest point to time t
+    // value of a series (or a bare points array) at the nearest known point to
+    // time t; null points (missing buckets) are skipped, null when the series
+    // has no known value at all
     function valueAt(s, t) {
       const pts = Array.isArray(s) ? s : s.points;
-      let best = pts[0], bd = Infinity;
+      let best = null, bd = Infinity;
       for (const p of pts) {
+        if (p.v == null) continue;
         const dx = Math.abs(p.t - t);
         if (dx < bd) { bd = dx; best = p; }
       }
@@ -475,13 +517,14 @@
       // chart supplies a tipFmt, the tooltip shows that instead.
       const tipFmt = opts.tipFmt;
       const vals = all.map((s) => {
-        const v = valueAt(s, t).v;
-        const tv = (s.tip && s.tip.length) ? valueAt(s.tip, t).v : null;
-        return { name: s.name, v, tv };
-      }).sort((a, b) => b.v - a.v);
+        const p = valueAt(s, t);
+        const tp = (s.tip && s.tip.length) ? valueAt(s.tip, t) : null;
+        return { name: s.name, v: p ? p.v : null, tv: tp ? tp.v : null };
+      }).sort((a, b) => (b.v == null ? -Infinity : b.v) - (a.v == null ? -Infinity : a.v));
       tip.innerHTML = `<div class="tip-sub" style="margin-bottom:4px;font-size:11px">${fmtTime(t)}</div>` +
         vals.map((r) => {
-          const shown = (r.tv != null && tipFmt) ? tipFmt(r.tv) : fmt(r.v);
+          // A series missing at the hovered time (down period) shows "–".
+          const shown = r.v == null ? "–" : ((r.tv != null && tipFmt) ? tipFmt(r.tv) : fmt(r.v));
           return `<div>${esc(r.name)}: <b>${shown}</b></div>`;
         }).join("");
       // Follow the cursor: the tooltip's left border sits on the pointer's

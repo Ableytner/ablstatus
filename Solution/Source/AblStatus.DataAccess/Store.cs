@@ -500,7 +500,10 @@ public sealed class Store : IDisposable
     /// yield an empty series. Ticks are bucketed into 5-minute windows at read
     /// time: gauge columns are averaged across the ticks in a window, cumulative
     /// counters (token totals) take the window's last value. Event series
-    /// (restarts/recreates) are the running SUM of event counters. Each point is
+    /// (restarts/recreates) are the running SUM of event counters. Table series
+    /// are grid-filled: every 5-minute bucket from `since` to now carries a
+    /// point, and buckets with no row are null (a missing-metric period the
+    /// frontend breaks the line across and shades). Each point is
     /// one 5-minute bucket, so the caller's Downsample is a no-op for the
     /// default 5m step.
     /// </summary>
@@ -605,25 +608,23 @@ public sealed class Store : IDisposable
                     });
                 }
 
-                if (target.NullFill)
+                // Grid-fill: one point per 5-minute bucket from the bucket
+                // containing `since` to the current bucket (inclusive). Buckets
+                // the query didn't return are null points — a missing-metric
+                // period (service down, collector outage); the frontend breaks
+                // the line across them and shades them as down-bands.
+                var have = new HashSet<DateTime>(series.Points.Select(p => p.Timestamp));
+                var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                var first = epoch + TimeSpan.FromSeconds(Math.Floor((since.ToUniversalTime() - epoch).TotalSeconds / 300) * 300);
+                var last = epoch + TimeSpan.FromSeconds(Math.Floor((DateTime.UtcNow - epoch).TotalSeconds / 300) * 300);
+                for (var t = first; t <= last; t += TimeSpan.FromMinutes(5))
                 {
-                    // Grid-fill: one point per 5-minute bucket from the bucket
-                    // containing `since` to the current bucket (inclusive).
-                    // Buckets the query didn't return are null points — a down
-                    // period on a latency series (no success row).
-                    var have = new HashSet<DateTime>(series.Points.Select(p => p.Timestamp));
-                    var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-                    var first = epoch + TimeSpan.FromSeconds(Math.Floor((since.ToUniversalTime() - epoch).TotalSeconds / 300) * 300);
-                    var last = epoch + TimeSpan.FromSeconds(Math.Floor((DateTime.UtcNow - epoch).TotalSeconds / 300) * 300);
-                    for (var t = first; t <= last; t += TimeSpan.FromMinutes(5))
+                    if (!have.Contains(t))
                     {
-                        if (!have.Contains(t))
-                        {
-                            series.Points.Add(new MetricPoint { Timestamp = t, Value = null });
-                        }
+                        series.Points.Add(new MetricPoint { Timestamp = t, Value = null });
                     }
-                    series.Points.Sort((a, b) => a.Timestamp.CompareTo(b.Timestamp));
                 }
+                series.Points.Sort((a, b) => a.Timestamp.CompareTo(b.Timestamp));
             }
         }
 
@@ -740,13 +741,6 @@ public sealed class Store : IDisposable
         public string EventWhere;
         /// <summary>Event type filter (for cumulative event series), or null for table series.</summary>
         public string? EventType;
-        /// <summary>
-        /// Grid-fill the 5-minute buckets between `since` and now with null
-        /// points where the table has no row (probe failure / down period).
-        /// Set only for latency series — every other series keeps the
-        /// connect-across-gaps behavior.
-        /// </summary>
-        public bool NullFill;
     }
 
     private static void AddTargetParams(SqliteCommand cmd, SeriesTarget t)
@@ -907,14 +901,13 @@ public sealed class Store : IDisposable
 
             // Latency (health probe round-trip, ms). Lives in the health table
             // keyed by the probe identity — not the service tables — so it gets
-            // its own branch. NullFill: a bucket without a success row is a
-            // down period; the frontend breaks the line and bands it.
+            // its own branch. Like every table series it is grid-filled: a
+            // bucket without a success row is a null point (down period).
             if (metric == "latency")
             {
                 if (K8sExists(db, id))
                 {
                     target = TableTarget("health", "latency_ms", "kind = 'k8s' AND entity = $a", "$a", id);
-                    target.NullFill = true;
                     return true;
                 }
                 if (DockerExists(db, id))
@@ -930,7 +923,6 @@ public sealed class Store : IDisposable
                     {
                         target = TableTarget("health", "latency_ms", "kind = 'docker' AND entity = $a", "$a", id);
                     }
-                    target.NullFill = true;
                     return true;
                 }
                 return false;
