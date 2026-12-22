@@ -196,9 +196,7 @@
 
   async function renderCharts() {
     const metrics = visibleMetrics();
-    for (let i = 0; i < metrics.length; i++) {
-      await loadChart(metrics[i].name, i);
-    }
+    await Promise.all(metrics.map((m, i) => loadChart(m.name, i)));
     // Reflect the active range in every panel header.
     document.querySelectorAll(".range-meta").forEach((el) => { el.textContent = "last " + range; });
   }

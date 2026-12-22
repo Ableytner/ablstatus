@@ -263,40 +263,57 @@ public sealed class Store : IDisposable
         var result = new LatestData();
         using var db = Connect();
 
-        // Latest tick row per identity (rn = 1), so an entity missing from the
-        // newest tick still shows its last known values.
+        // Latest tick row per identity.
         foreach (var h in QueryRows<HostRow>(db,
-                "SELECT host, fetched_at, cpu_utilization, cpu_cores, cpu_total_cores, ram_total_bytes, ram_used_bytes FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY host ORDER BY fetched_at DESC) rn FROM hosts) WHERE rn = 1;",
+                "SELECT d.host, d.fetched_at, d.cpu_utilization, d.cpu_cores, d.cpu_total_cores, d.ram_total_bytes, d.ram_used_bytes " +
+                "FROM hosts d " +
+                "JOIN (SELECT host, MAX(fetched_at) AS m FROM hosts GROUP BY host) x " +
+                "ON x.host = d.host AND x.m = d.fetched_at;",
                 ReadHostRow))
         {
             result.Hosts[h.Host] = h;
         }
         foreach (var d in QueryRows<DiskRow>(db,
-                "SELECT host, mount, fetched_at, total_bytes, used_bytes FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY host, mount ORDER BY fetched_at DESC) rn FROM disks) WHERE rn = 1;",
+                "SELECT d.host, d.mount, d.fetched_at, d.total_bytes, d.used_bytes " +
+                "FROM disks d " +
+                "JOIN (SELECT host, mount, MAX(fetched_at) AS m FROM disks GROUP BY host, mount) x " +
+                "ON x.host = d.host AND x.mount = d.mount AND x.m = d.fetched_at;",
                 ReadDiskRow))
         {
             result.Disks[diskKey(d.Host, d.Mount)] = d;
         }
         foreach (var d in QueryRows<DockerServiceRow>(db,
-                "SELECT host, container, fetched_at, cpu_utilization, ram_utilization, fs_read_bytes, fs_write_bytes FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY host, container ORDER BY fetched_at DESC) rn FROM \"docker-compose-services\") WHERE rn = 1;",
+                "SELECT d.host, d.container, d.fetched_at, d.cpu_utilization, d.ram_utilization, d.fs_read_bytes, d.fs_write_bytes " +
+                "FROM \"docker-compose-services\" d " +
+                "JOIN (SELECT host, container, MAX(fetched_at) AS m FROM \"docker-compose-services\" GROUP BY host, container) x " +
+                "ON x.host = d.host AND x.container = d.container AND x.m = d.fetched_at;",
                 ReadDockerRow))
         {
             result.DockerServices[diskKey(d.Host, d.Container)] = d;
         }
         foreach (var k in QueryRows<K8sServiceRow>(db,
-                "SELECT namespace, workload, fetched_at, replicas_desired, replicas_ready, cpu_utilization, ram_utilization, fs_read_bytes, fs_write_bytes FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY namespace, workload ORDER BY fetched_at DESC) rn FROM \"kubernetes-services\") WHERE rn = 1;",
+                "SELECT d.namespace, d.workload, d.fetched_at, d.replicas_desired, d.replicas_ready, d.cpu_utilization, d.ram_utilization, d.fs_read_bytes, d.fs_write_bytes " +
+                "FROM \"kubernetes-services\" d " +
+                "JOIN (SELECT namespace, workload, MAX(fetched_at) AS m FROM \"kubernetes-services\" GROUP BY namespace, workload) x " +
+                "ON x.namespace = d.namespace AND x.workload = d.workload AND x.m = d.fetched_at;",
                 ReadK8sRow))
         {
             result.K8sServices[diskKey(k.Namespace, k.Workload)] = k;
         }
         foreach (var g in QueryRows<GpuRow>(db,
-                "SELECT host, gpu, fetched_at, utilization, vram_total_bytes, vram_used_bytes, temperature, power_watts FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY host, gpu ORDER BY fetched_at DESC) rn FROM gpus) WHERE rn = 1;",
+                "SELECT d.host, d.gpu, d.fetched_at, d.utilization, d.vram_total_bytes, d.vram_used_bytes, d.temperature, d.power_watts " +
+                "FROM gpus d " +
+                "JOIN (SELECT host, gpu, MAX(fetched_at) AS m FROM gpus GROUP BY host, gpu) x " +
+                "ON x.host = d.host AND x.gpu = d.gpu AND x.m = d.fetched_at;",
                 ReadGpuRow))
         {
             result.Gpus[diskKey(g.Host, g.Gpu)] = g;
         }
         foreach (var t in QueryRows<TokenRow>(db,
-                "SELECT name, fetched_at, total_tokens, reported_tokens FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY name ORDER BY fetched_at DESC) rn FROM tokens) WHERE rn = 1;",
+                "SELECT d.name, d.fetched_at, d.total_tokens, d.reported_tokens " +
+                "FROM tokens d " +
+                "JOIN (SELECT name, MAX(fetched_at) AS m FROM tokens GROUP BY name) x " +
+                "ON x.name = d.name AND x.m = d.fetched_at;",
                 ReadTokenRow))
         {
             result.Tokens[t.Name] = t;
@@ -324,7 +341,10 @@ public sealed class Store : IDisposable
         // decides "down" from staleness. The latest row's latency backs the
         // detail page's latency stat card.
         foreach (var row in QueryRows<HealthRow>(db,
-                "SELECT entity, kind, host, fetched_at, latency_ms FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY entity, kind, host ORDER BY fetched_at DESC) rn FROM health) WHERE rn = 1;",
+                "SELECT d.entity, d.kind, d.host, d.fetched_at, d.latency_ms " +
+                "FROM health d " +
+                "JOIN (SELECT entity, kind, host, MAX(fetched_at) AS m FROM health GROUP BY entity, kind, host) x " +
+                "ON x.entity = d.entity AND x.kind = d.kind AND x.host = d.host AND x.m = d.fetched_at;",
                 r => new HealthRow
                 {
                     Entity = r.GetString(0),

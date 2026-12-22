@@ -15,6 +15,7 @@
     <EmbeddedResource Include="Migrations\0001-initial.sql" />
     <EmbeddedResource Include="Migrations\0002-health.sql" />
     <EmbeddedResource Include="Migrations\0003-service-disk.sql" />
+    <EmbeddedResource Include="Migrations\0004-series-indexes.sql" />
   </ItemGroup>
 
 </Project>

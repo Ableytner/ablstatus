@@ -476,18 +476,20 @@
     });
 
     // Row 1: cluster CPU (single) + top-10 services by CPU (overlay).
-    await loadSingleChart({ box: "chart-cpu", legend: "chart-cpu-legend", series: "system:cpu", metric: findSys(ov, "cpu"), since: cpuRange, height: 180, fmt: FMT.pct, tipKeys: ["system:cpuCores", "system:cpuTotal"], tipFmt: [FMT.cores.fmt, FMT.cores.fmt] });
-    await loadSvcOverlay({ box: "chart-cpu-svc", legend: "chart-cpu-svc-legend", services, metricName: "cpu", format: "cores", since: "24h", height: 180, fmt: FMT.cores, top: 10 });
     // Row 2: cluster memory (single, GiB) + top-10 services by RAM (overlay, GiB).
-    await loadSingleChart({ box: "chart-ram", legend: "chart-ram-legend", series: "system:ram", metric: findSys(ov, "ram"), since: ramRange, height: 180, gradId: "gradRam", fmt: FMT.pct, pctOf: "system:ramTotal", tipKeys: ["system:ram", "system:ramTotal"], tipFmt: [FMT.gib.fmt, FMT.gib.fmt] });
-    await loadSvcOverlay({ box: "chart-ram-svc", legend: "chart-ram-svc-legend", services, metricName: "ram", format: "bytes", since: "24h", height: 180, fmt: FMT.gibB, top: 10 });
     // Row 3: per-host CPU (%) + per-host memory (%) overlays. Each line is a
     // host's own percentage (<host>:cpu / <host>:ram); the hover tooltip shows
     // the real cores / GiB behind it (system:cpuByHost / system:ramByHost).
     const hosts = (ov.groups || []).find((g) => g.id === "hosts");
     const hostSvcs = hosts ? hosts.services : [];
-    await loadHostOverlay({ box: "chart-cpu-host", legend: "chart-cpu-host-legend", hosts: hostSvcs, metricName: "cpu", since: cpuRange, height: 180, fmt: FMT.pct, tipSeriesFor: (s) => "system:cpuByHost:" + s.id, tipFmt: FMT.cores.fmt });
-    await loadHostOverlay({ box: "chart-ram-host", legend: "chart-ram-host-legend", hosts: hostSvcs, metricName: "ram", since: ramRange, height: 180, fmt: FMT.pct, tipSeriesFor: (s) => "system:ramByHost:" + s.id, tipFmt: FMT.gibB.fmt, gradId: "gradRamHost" });
+    await Promise.all([
+      loadSingleChart({ box: "chart-cpu", legend: "chart-cpu-legend", series: "system:cpu", metric: findSys(ov, "cpu"), since: cpuRange, height: 180, fmt: FMT.pct, tipKeys: ["system:cpuCores", "system:cpuTotal"], tipFmt: [FMT.cores.fmt, FMT.cores.fmt] }),
+      loadSvcOverlay({ box: "chart-cpu-svc", legend: "chart-cpu-svc-legend", services, metricName: "cpu", format: "cores", since: "24h", height: 180, fmt: FMT.cores, top: 10 }),
+      loadSingleChart({ box: "chart-ram", legend: "chart-ram-legend", series: "system:ram", metric: findSys(ov, "ram"), since: ramRange, height: 180, gradId: "gradRam", fmt: FMT.pct, pctOf: "system:ramTotal", tipKeys: ["system:ram", "system:ramTotal"], tipFmt: [FMT.gib.fmt, FMT.gib.fmt] }),
+      loadSvcOverlay({ box: "chart-ram-svc", legend: "chart-ram-svc-legend", services, metricName: "ram", format: "bytes", since: "24h", height: 180, fmt: FMT.gibB, top: 10 }),
+      loadHostOverlay({ box: "chart-cpu-host", legend: "chart-cpu-host-legend", hosts: hostSvcs, metricName: "cpu", since: cpuRange, height: 180, fmt: FMT.pct, tipSeriesFor: (s) => "system:cpuByHost:" + s.id, tipFmt: FMT.cores.fmt }),
+      loadHostOverlay({ box: "chart-ram-host", legend: "chart-ram-host-legend", hosts: hostSvcs, metricName: "ram", since: ramRange, height: 180, fmt: FMT.pct, tipSeriesFor: (s) => "system:ramByHost:" + s.id, tipFmt: FMT.gibB.fmt, gradId: "gradRamHost" }),
+    ]);
   }
 
   // ---------- main ----------
