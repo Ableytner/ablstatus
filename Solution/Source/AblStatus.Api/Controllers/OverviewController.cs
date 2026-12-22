@@ -76,12 +76,14 @@ public class OverviewController(SnapshotReader reader, Store store, CollectorSta
         return Ok(_reader.Read()?.Services ?? new List<Service>());
     }
 
-    /// <summary>One service by id.</summary>
+    /// <summary>One service by id. Deleted services are returned with their
+    /// last stored data and status "deleted" (the detail page stays reachable
+    /// by direct link); ids never seen return 404.</summary>
     [HttpGet("services/{id}")]
     public IActionResult Service(string id)
     {
         Response.Headers.CacheControl = "no-store";
-        var svc = _reader.Read()?.Services.FirstOrDefault(s => s.Id == id);
+        var svc = _reader.ReadService(id);
         if (svc is null)
         {
             return NotFound(new { error = "service not found" });

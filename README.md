@@ -21,7 +21,7 @@ Solution/
   Source/
     AblStatus.Core/
       Models/          Status, Metric, Service, Notice
-      Collectors/      ICollector, PrometheusCollector
+      Collectors/      ICollector, PrometheusCollector, ActiveServices
     AblStatus.DataAccess/
       Migrations/      0001-initial.sql
       DbMigrationHandler.cs
@@ -131,7 +131,12 @@ Durations are single-segment strings (`30s`, `5m`, `24h`, `7d`, `1.5h`).
    one point per metric at the current 5-minute bucket (idempotent — repeated
    ticks in a bucket overwrite).
 3. The public API reads the latest bucketed rows from SQLite on every request
-   (`SnapshotReader`); charts read from the same tables.
+   (`SnapshotReader`); charts read from the same tables. Only the entities
+   reported by the **last successful fetch** are displayed — an in-memory
+   `ActiveServices` registry (updated by the collector after each persisted
+   tick) hides entities that are no longer reported, e.g. deleted services.
+   Their history stays in the database, so a service that comes back
+   reappears with its data intact; a failed fetch keeps the last good set.
 4. Metric points older than `ABLSTATUS_PRUNE_AFTER` are pruned by a dedicated
    `PruneService`, which runs once at startup and then exactly once per day.
 5. The status banner is read from the mounted `/data/notice.json` file on
@@ -143,6 +148,11 @@ Durations are single-segment strings (`30s`, `5m`, `24h`, `7d`, `1.5h`).
 Each service has a `Status` of `up` / `degraded` / `down` / `unknown`. A group's
 status is the worst of its members; the overall status is the worst across all
 services. The status banner carries its own status that tints the banner.
+
+A service the last successful fetch no longer reports (e.g. deleted) is hidden
+from the overview and the services list, but `GET /api/v1/services/{id}` still
+returns it — with its last stored data and `status: "deleted"` — so the detail
+page stays reachable by direct link.
 
 ### JSON contract
 
@@ -279,7 +289,7 @@ Public:
 | GET | `/api/v1/overview` | `{ overview, services, source }` — the current snapshot plus data-source health. `overview`/`services` are `null`/`[]` until the first tick succeeds. |
 | GET | `/api/v1/source` | Data-source health: `{ collector, reachable, stale, lastSuccessAt, lastAttemptAt, lastError, intervalSeconds }`. `stale` is true when the last successful collection is older than two intervals (or never succeeded) — the UI's "cached data" banner signal. |
 | GET | `/api/v1/services` | Flat list of services. |
-| GET | `/api/v1/services/{id}` | One service. |
+| GET | `/api/v1/services/{id}` | One service. Deleted services are returned with their last stored data and `status: "deleted"`; ids never seen return 404. |
 | GET | `/api/v1/series?series=NAME&since=24h&step=5m` | Historical points. `since` accepts a duration (`24h`, `7d`) or RFC3339. Series names are free-form `<service>:<metric>` (e.g. `ainz:cpu`, `gpu:util`, `cdn:replicas`, `jellyfin:ram`) or `system:<metric>` (e.g. `system:cpu`). |
 | GET | `/api/v1/notice` | The status banner from the mounted notice file, or `null`. |
 

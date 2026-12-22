@@ -5,7 +5,7 @@
   const API = "/api/v1";
   const id = location.pathname.split("/").filter(Boolean).pop();
 
-  const STATUS_LABEL = { up: "Operational", degraded: "Degraded", down: "Down", unknown: "Unknown" };
+  const STATUS_LABEL = { up: "Operational", degraded: "Degraded", down: "Down", unknown: "Unknown", deleted: "Deleted" };
   // Config from /api/v1/config (retention window); fetched once at init.
   // RANGES is built from it: the second range is always the full retention.
   let CONFIG = null;
@@ -170,7 +170,7 @@
         ? tipSpec.map((t) => ({ points: byName[t.key] || [], fmt: t.fmt }))
         : undefined;
       const metric = svc.metrics.find((m) => m.name === name);
-      window.AblCharts.areaChart(box, points, { height: 200, unit: AblCharts.metricUnit(metric), color: colorFor(i), id: "grad-" + name, tip, yMax: metric && metric.format === "pct" ? 100 : undefined });
+      window.AblCharts.areaChart(box, points, { height: 200, unit: AblCharts.metricUnit(metric), color: colorFor(i), id: "grad-" + name, tip, step: name === "restarts", yMax: metric && metric.format === "pct" ? 100 : undefined });
       const legend = document.getElementById("legend-" + name);
       if (legend && points.length) {
         // now/avg/peak over the known (non-null) values only; "now" is the

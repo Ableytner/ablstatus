@@ -10,8 +10,9 @@
     degraded: "Degraded",
     down: "Outage",
     unknown: "Unknown",
+    deleted: "Deleted",
   };
-  const STATUS_WORD = { up: "Operational", degraded: "Degraded", down: "Down", unknown: "Unknown" };
+  const STATUS_WORD = { up: "Operational", degraded: "Degraded", down: "Down", unknown: "Unknown", deleted: "Deleted" };
   const PALETTE = ["#2f6fed", "#12c784", "#f5a623", "#e05297", "#8b5cf6", "#06b6d4", "#ef4444", "#84cc16", "#f97316", "#0ea5e9"];
 
   // Value formatters for the cluster charts: `fmt` (tooltip/legend, with unit)

@@ -29,12 +29,14 @@ public class Program
         builder.Services.AddSingleton(sp => Store.Open(DbPath));
         builder.Services.AddSingleton<NoticeFile>();
         builder.Services.AddSingleton<CollectorStatus>();
+        builder.Services.AddSingleton<ActiveServices>();
         builder.Services.AddSingleton<SnapshotReader>();
         builder.Services.AddHttpClient("prometheus", c => c.Timeout = TimeSpan.FromSeconds(10));
         builder.Services.AddSingleton<ICollector>(sp => new PrometheusCollector(
             sp.GetRequiredService<IHttpClientFactory>().CreateClient("prometheus"),
             options.PrometheusUrl,
-            sp.GetRequiredService<Store>()));
+            sp.GetRequiredService<Store>(),
+            sp.GetRequiredService<ActiveServices>()));
         builder.Services.AddHostedService<CollectorService>();
         builder.Services.AddHostedService<PruneService>();
 

@@ -15,11 +15,12 @@ namespace AblStatus.Core.Collectors;
 /// recreates, scales, host restarts) are computed here by comparing the current
 /// fetch against the previous stored state.
 /// </summary>
-public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store store) : ICollector
+public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store store, ActiveServices activeServices) : ICollector
 {
     private readonly HttpClient _http = http;
     private readonly string _baseUrl = baseUrl.TrimEnd('/');
     private readonly Store _store = store;
+    private readonly ActiveServices _activeServices = activeServices;
     // Dedicated probe client: a hard 1 s timeout so a hung endpoint can't stall the tick.
     private readonly HttpClient _probeHttp = new() { Timeout = TimeSpan.FromSeconds(1) };
 
@@ -582,6 +583,11 @@ public sealed class PrometheusCollector(HttpClient http, string baseUrl, Store s
         // per-host rows (system:cpu / cpuCores / ram).
 
         _store.WriteTick(data);
+
+        // The tick is persisted: Prometheus reported exactly these identities
+        // this fetch — the reader hides everything else. A failed tick never
+        // gets here, so the last good snapshot survives a collector outage.
+        _activeServices.Update(data);
     }
 
     // ------------------------------------------------------------------

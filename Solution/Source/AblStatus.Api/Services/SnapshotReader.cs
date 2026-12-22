@@ -1,5 +1,6 @@
 using System.Globalization;
 using AblStatus.Api.Configuration;
+using AblStatus.Core.Collectors;
 using AblStatus.Core.Models;
 using AblStatus.DataAccess;
 using AblStatus.DataAccess.Models;
@@ -10,9 +11,11 @@ namespace AblStatus.Api.Services;
 /// Reads the latest bucketed rows + recent events from the <see cref="Store"/>
 /// and reconstructs the exact frontend <see cref="Snapshot"/> (display shaping:
 /// labels, formats, units, status, grouping, uptime). This is the only place
-/// that knows how the data looks on screen.
+/// that knows how the data looks on screen. Entities the last successful fetch
+/// no longer reports (e.g. deleted services) are filtered out via
+/// <see cref="ActiveServices"/> — their stored history is kept.
 /// </summary>
-public sealed class SnapshotReader(Store store, AblStatusOptions options)
+public sealed class SnapshotReader(Store store, AblStatusOptions options, ActiveServices activeServices)
 {
     /// <summary>
     /// Builds the current <see cref="Snapshot"/> from the database.
@@ -25,6 +28,23 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
         // cells can show a cumulative SUM(counter); the "grace" window is
         // filtered below.
         var latest = store.ReadLatest(options.PruneAfterDuration);
+
+        // Hide entities the last successful fetch no longer reports (e.g. a
+        // deleted service). The stored history is kept (pruned after the
+        // retention window), so a returning service reappears with its data
+        // intact. Before the first successful fetch the registry is empty and
+        // nothing is filtered — the persisted data shows as-is until the first
+        // tick lands.
+        var active = activeServices.Get();
+        if (active.Populated)
+        {
+            RemoveInactive(latest.Hosts, active.Hosts);
+            RemoveInactive(latest.K8sServices, active.K8sServices);
+            RemoveInactive(latest.DockerServices, active.DockerServices);
+            RemoveInactive(latest.Gpus, active.Gpus);
+            if (!active.K3s) latest.K3s = null;
+        }
+
         if (latest.Hosts.Count == 0 && latest.K8sServices.Count == 0 && latest.DockerServices.Count == 0
             && latest.Gpus.Count == 0 && latest.K3s is null)
             return null;
@@ -36,21 +56,18 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
         var services = new List<Service>();
         var hostActuals = new List<Metric>();
 
-        // ---- health probes: rolling uptime over the full retention window + down detection ----
+        // ---- health probes: rolling uptime over the full retention window ----
         // "Probed" = has a heartbeat row in the retention window. Uptime =
-        // fraction of expected ticks with a success row; Down when the last
-        // heartbeat is older than the last two fetches. Non-probed services
-        // keep their derived status and show "-" for uptime.
+        // fraction of expected ticks with a success row. Non-probed services
+        // keep their derived status and show "-" for uptime. Down detection
+        // (a stale heartbeat) lives in the per-service builders.
         var since = now - options.PruneAfterDuration;
         var uptimeMap = store.ReadUptime(since);
         var expectedTicks = Math.Max(1, (int)Math.Floor((now - since).TotalSeconds / options.IntervalDuration.TotalSeconds));
-        var healthCutoff = now - 2 * options.IntervalDuration;
         double? UptimeFor(string key) =>
             uptimeMap.TryGetValue(key, out var upTicks)
                 ? Math.Clamp(upTicks / (double)expectedTicks * 100.0, 0, 100)
                 : null;
-        bool HealthDown(string key) =>
-            latest.Health.TryGetValue(key, out var last) && last.FetchedAt < healthCutoff;
 
         // ---- hosts ----
         foreach (var (id, h) in latest.Hosts)
@@ -125,80 +142,9 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
         }
 
         // ---- kubernetes ----
-        foreach (var (key, k) in latest.K8sServices)
+        foreach (var k in latest.K8sServices.Values)
         {
-            // Key is "namespace:workload"; the frontend id is the bare workload
-            // name (names are unique across namespaces).
-            var sep = key.LastIndexOf(':');
-            var id = sep >= 0 ? key[(sep + 1)..] : key;
-            var ns = sep >= 0 ? key[..sep] : "";
-
-            double? cpu = k.CpuUtilization;
-            double? ram = k.RamUtilization;
-            double? avail = k.ReplicasReady.HasValue ? (double)k.ReplicasReady.Value : null;
-            double? spec = k.ReplicasDesired.HasValue ? (double)k.ReplicasDesired.Value : null;
-
-            Status status;
-            if (avail is { } a && spec is { } sp)
-            {
-                if (a <= 0 && sp > 0) status = Status.Down;
-                else if (a < sp) status = Status.Degraded;
-                else status = Status.Up;
-            }
-            else status = Status.Unknown;
-
-            // Grace: a restart or scale event within the grace period keeps it Degraded.
-            if (status == Status.Up && recentEvents.Any(e => e.Kind == "k8s" && e.Entity == id && e.Type is "restart" or "scale"))
-                status = Status.Degraded;
-
-            // Health probe: a stale heartbeat (no success within the last two
-            // fetches) overrides the derived status to Down.
-            var k8sHealthKey = Store.HealthKey(id, "k8s", "");
-            if (latest.Health.ContainsKey(k8sHealthKey) && HealthDown(k8sHealthKey))
-                status = Status.Down;
-
-            // The restarts cell is the cumulative count (running SUM of the
-            // 'restart' events for this workload).
-            var restarts = latest.Events.Where(e => e.Kind == "k8s" && e.Entity == id && e.Type == "restart").Sum(e => (double)e.Counter);
-
-            var k8sMetrics = new List<Metric>
-            {
-                Metric("replicas", "Replicas", "frac", avail, null, spec),
-                Metric("cpu", "CPU", "cores", cpu, "cores"),
-                Metric("ram", "RAM", "bytes", ram, "B"),
-                Metric("restarts", "Restarts", "num", restarts, null),
-            };
-
-            // Per-service disk I/O throughput (rootfs/writable layer). Only shown
-            // when cAdvisor has an fs sample for this workload.
-            if (k.FsReadBytes.HasValue)
-            {
-                k8sMetrics.Add(Metric("fsRead", "Disk read (5m avg)", "bps", k.FsReadBytes, "B/s"));
-            }
-            if (k.FsWriteBytes.HasValue)
-            {
-                k8sMetrics.Add(Metric("fsWrite", "Disk write (5m avg)", "bps", k.FsWriteBytes, "B/s"));
-            }
-
-            // Health probe latency (ms). Only probed services have a heartbeat
-            // row; the card shows the latest probe, the chart the 5-min
-            // averages (null-filled across down periods).
-            if (latest.Health.TryGetValue(k8sHealthKey, out var k8sHealth) && k8sHealth.LatencyMs.HasValue)
-            {
-                k8sMetrics.Add(Metric("latency", "Latency", "ms", k8sHealth.LatencyMs, "ms"));
-            }
-
-            services.Add(new Service
-            {
-                Id = id,
-                Name = id,
-                Group = "kubernetes",
-                Description = ns,
-                Status = status,
-                Uptime = latest.Health.ContainsKey(k8sHealthKey) ? UptimeFor(k8sHealthKey) : null,
-                Updated = k.FetchedAt,
-                Metrics = k8sMetrics,
-            });
+            services.Add(BuildK8sService(k, latest, recentEvents, UptimeFor));
         }
 
         // ---- gpu (one service; values aggregated across all gpu rows) ----
@@ -270,79 +216,9 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
         }
 
         // ---- docker containers ----
-        foreach (var (key, d) in latest.DockerServices)
+        foreach (var d in latest.DockerServices.Values)
         {
-            // Key is "{instance}:{name}" (raw cAdvisor instance). Reconstruct the
-            // frontend id: bare name when unique, else "instance+name".
-            var inst = d.Host;
-            var n = d.Container;
-
-            var id = latest.DockerServices.Values.Count(x => x.Container == n) > 1 ? $"{inst}+{n}" : n;
-            // The description is the host; the frontend builds the display name
-            // "host · container" from it (svcDisplayName in app.js).
-            var description = inst;
-
-            // Grace: a recreate event within the grace period keeps it Degraded.
-            // A stopped container drops out of cAdvisor, so there is no "down" state.
-            var status = recentEvents.Any(e => e.Kind == "docker" && e.Entity == n && e.Host == inst && e.Type == "recreate")
-                ? Status.Degraded
-                : Status.Up;
-
-            // Health probe: a stale heartbeat (no success within the last two
-            // fetches) overrides the derived status to Down.
-            var dockerHealthKey = Store.HealthKey(n, "docker", inst);
-            if (latest.Health.ContainsKey(dockerHealthKey) && HealthDown(dockerHealthKey))
-                status = Status.Down;
-
-            // The restarts cell is the cumulative recreate count (all retained
-            // events, not just the grace period).
-            var restarts = latest.Events.Where(e => e.Kind == "docker" && e.Entity == n && e.Host == inst && e.Type == "recreate").Sum(e => (double)e.Counter);
-
-            var dockerMetrics = new List<Metric>
-            {
-                Metric("cpu", "CPU", "cores", d.CpuUtilization, "cores"),
-                Metric("ram", "RAM", "bytes", d.RamUtilization, "B"),
-                Metric("restarts", "Restarts", "num", restarts, null),
-            };
-
-            // Token suppliers (the tokens table is keyed by container name):
-            // the cumulative total, restart-safe across the supplier's own
-            // restarts.
-            if (latest.Tokens.TryGetValue(n, out var tok) && tok.TotalTokens.HasValue)
-            {
-                dockerMetrics.Add(Metric("tokens", "Total tokens", "tokens", tok.TotalTokens.Value, "tokens"));
-            }
-
-            // Per-service disk I/O throughput (rootfs/writable layer). Only shown
-            // when cAdvisor has an fs sample for this container.
-            if (d.FsReadBytes.HasValue)
-            {
-                dockerMetrics.Add(Metric("fsRead", "Disk read (5m avg)", "bps", d.FsReadBytes, "B/s"));
-            }
-            if (d.FsWriteBytes.HasValue)
-            {
-                dockerMetrics.Add(Metric("fsWrite", "Disk write (5m avg)", "bps", d.FsWriteBytes, "B/s"));
-            }
-
-            // Health probe latency (ms). Only probed services have a heartbeat
-            // row; the card shows the latest probe, the chart the 5-min
-            // averages (null-filled across down periods).
-            if (latest.Health.TryGetValue(dockerHealthKey, out var dockerHealth) && dockerHealth.LatencyMs.HasValue)
-            {
-                dockerMetrics.Add(Metric("latency", "Latency", "ms", dockerHealth.LatencyMs, "ms"));
-            }
-
-            services.Add(new Service
-            {
-                Id = id,
-                Name = n,
-                Group = "containers",
-                Description = description,
-                Status = status,
-                Uptime = latest.Health.ContainsKey(dockerHealthKey) ? UptimeFor(dockerHealthKey) : null,
-                Updated = d.FetchedAt,
-                Metrics = dockerMetrics,
-            });
+            services.Add(BuildDockerService(d, latest, recentEvents, UptimeFor));
         }
 
         // ---- groups + overview ----
@@ -442,7 +318,234 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options)
         return new Snapshot { Overview = overview, Services = services };
     }
 
+    /// <summary>
+    /// One service by id, for the detail page. An active service is returned as
+    /// in the snapshot; a service the last successful fetch no longer reports
+    /// (deleted) is returned with its last stored data and status
+    /// <see cref="Status.Deleted"/> — the page stays reachable by direct link.
+    /// Null when the id was never seen.
+    /// </summary>
+    public Service? ReadService(string id)
+    {
+        var svc = Read()?.Services.FirstOrDefault(s => s.Id == id);
+        if (svc is not null) return svc;
+
+        // Before the first successful fetch nothing is filtered, so every
+        // persisted service was already found above; past that point a miss
+        // means the service is no longer reported.
+        if (!activeServices.Get().Populated) return null;
+
+        return ReadDeletedService(id);
+    }
+
     // ---- helpers ----
+
+    /// <summary>
+    /// Builds the deleted service for <paramref name="id"/> from the latest
+    /// stored rows (docker, then k8s) with its last data and status
+    /// <see cref="Status.Deleted"/>. Grace events are irrelevant once the
+    /// status is forced, so none are passed to the builders.
+    /// </summary>
+    private Service? ReadDeletedService(string id)
+    {
+        var latest = store.ReadLatest(options.PruneAfterDuration);
+
+        var now = DateTime.UtcNow;
+        var since = now - options.PruneAfterDuration;
+        var uptimeMap = store.ReadUptime(since);
+        var expectedTicks = Math.Max(1, (int)Math.Floor((now - since).TotalSeconds / options.IntervalDuration.TotalSeconds));
+        double? UptimeFor(string key) =>
+            uptimeMap.TryGetValue(key, out var upTicks)
+                ? Math.Clamp(upTicks / (double)expectedTicks * 100.0, 0, 100)
+                : null;
+
+        // docker: bare name, or "instance+name" when the name ran on more than
+        // one host (the docker group's id scheme).
+        var plus = id.IndexOf('+');
+        var docker = plus > 0
+            ? latest.DockerServices.Values.FirstOrDefault(d => d.Host == id[..plus] && d.Container == id[(plus + 1)..])
+            : latest.DockerServices.Values.Where(d => d.Container == id).OrderByDescending(d => d.FetchedAt).FirstOrDefault();
+        if (docker is not null)
+        {
+            var svc = BuildDockerService(docker, latest, [], UptimeFor);
+            svc.Status = Status.Deleted;
+            return svc;
+        }
+
+        // k8s: bare workload name (names are unique across namespaces).
+        var k8s = latest.K8sServices.Values.FirstOrDefault(k => k.Workload == id);
+        if (k8s is not null)
+        {
+            var svc = BuildK8sService(k8s, latest, [], UptimeFor);
+            svc.Status = Status.Deleted;
+            return svc;
+        }
+
+        return null;
+    }
+
+    /// <summary>Shapes one k8s workload row into the frontend service.</summary>
+    private Service BuildK8sService(K8sServiceRow k, LatestData latest, List<EventRow> recentEvents, Func<string, double?> uptimeFor)
+    {
+        var id = k.Workload;
+        var ns = k.Namespace;
+
+        double? cpu = k.CpuUtilization;
+        double? ram = k.RamUtilization;
+        double? avail = k.ReplicasReady.HasValue ? (double)k.ReplicasReady.Value : null;
+        double? spec = k.ReplicasDesired.HasValue ? (double)k.ReplicasDesired.Value : null;
+
+        Status status;
+        if (avail is { } a && spec is { } sp)
+        {
+            if (a <= 0 && sp > 0) status = Status.Down;
+            else if (a < sp) status = Status.Degraded;
+            else status = Status.Up;
+        }
+        else status = Status.Unknown;
+
+        // Grace: a restart or scale event within the grace period keeps it Degraded.
+        if (status == Status.Up && recentEvents.Any(e => e.Kind == "k8s" && e.Entity == id && e.Type is "restart" or "scale"))
+            status = Status.Degraded;
+
+        // Health probe: a stale heartbeat (no success within the last two
+        // fetches) overrides the derived status to Down.
+        var k8sHealthKey = Store.HealthKey(id, "k8s", "");
+        if (latest.Health.ContainsKey(k8sHealthKey) && HealthDown(latest, k8sHealthKey))
+            status = Status.Down;
+
+        // The restarts cell is the cumulative count (running SUM of the
+        // 'restart' events for this workload).
+        var restarts = latest.Events.Where(e => e.Kind == "k8s" && e.Entity == id && e.Type == "restart").Sum(e => (double)e.Counter);
+
+        var k8sMetrics = new List<Metric>
+        {
+            Metric("replicas", "Replicas", "frac", avail, null, spec),
+            Metric("cpu", "CPU", "cores", cpu, "cores"),
+            Metric("ram", "RAM", "bytes", ram, "B"),
+            Metric("restarts", "Restarts", "num", restarts, null),
+        };
+
+        // Per-service disk I/O throughput (rootfs/writable layer). Only shown
+        // when cAdvisor has an fs sample for this workload.
+        if (k.FsReadBytes.HasValue)
+        {
+            k8sMetrics.Add(Metric("fsRead", "Disk read (5m avg)", "bps", k.FsReadBytes, "B/s"));
+        }
+        if (k.FsWriteBytes.HasValue)
+        {
+            k8sMetrics.Add(Metric("fsWrite", "Disk write (5m avg)", "bps", k.FsWriteBytes, "B/s"));
+        }
+
+        // Health probe latency (ms). Only probed services have a heartbeat
+        // row; the card shows the latest probe, the chart the 5-min
+        // averages (null-filled across down periods).
+        if (latest.Health.TryGetValue(k8sHealthKey, out var k8sHealth) && k8sHealth.LatencyMs.HasValue)
+        {
+            k8sMetrics.Add(Metric("latency", "Latency", "ms", k8sHealth.LatencyMs, "ms"));
+        }
+
+        return new Service
+        {
+            Id = id,
+            Name = id,
+            Group = "kubernetes",
+            Description = ns,
+            Status = status,
+            Uptime = latest.Health.ContainsKey(k8sHealthKey) ? uptimeFor(k8sHealthKey) : null,
+            Updated = k.FetchedAt,
+            Metrics = k8sMetrics,
+        };
+    }
+
+    /// <summary>Shapes one docker container row into the frontend service.</summary>
+    private Service BuildDockerService(DockerServiceRow d, LatestData latest, List<EventRow> recentEvents, Func<string, double?> uptimeFor)
+    {
+        // The frontend id: bare name when unique, else "instance+name".
+        var inst = d.Host;
+        var n = d.Container;
+        var id = latest.DockerServices.Values.Count(x => x.Container == n) > 1 ? $"{inst}+{n}" : n;
+        // The description is the host; the frontend builds the display name
+        // "host · container" from it (svcDisplayName in app.js).
+        var description = inst;
+
+        // Grace: a recreate event within the grace period keeps it Degraded.
+        // A stopped container drops out of cAdvisor, so there is no "down" state.
+        var status = recentEvents.Any(e => e.Kind == "docker" && e.Entity == n && e.Host == inst && e.Type == "recreate")
+            ? Status.Degraded
+            : Status.Up;
+
+        // Health probe: a stale heartbeat (no success within the last two
+        // fetches) overrides the derived status to Down.
+        var dockerHealthKey = Store.HealthKey(n, "docker", inst);
+        if (latest.Health.ContainsKey(dockerHealthKey) && HealthDown(latest, dockerHealthKey))
+            status = Status.Down;
+
+        // The restarts cell is the cumulative recreate count (all retained
+        // events, not just the grace period).
+        var restarts = latest.Events.Where(e => e.Kind == "docker" && e.Entity == n && e.Host == inst && e.Type == "recreate").Sum(e => (double)e.Counter);
+
+        var dockerMetrics = new List<Metric>
+        {
+            Metric("cpu", "CPU", "cores", d.CpuUtilization, "cores"),
+            Metric("ram", "RAM", "bytes", d.RamUtilization, "B"),
+            Metric("restarts", "Restarts", "num", restarts, null),
+        };
+
+        // Token suppliers (the tokens table is keyed by container name):
+        // the cumulative total, restart-safe across the supplier's own
+        // restarts.
+        if (latest.Tokens.TryGetValue(n, out var tok) && tok.TotalTokens.HasValue)
+        {
+            dockerMetrics.Add(Metric("tokens", "Total tokens", "tokens", tok.TotalTokens.Value, "tokens"));
+        }
+
+        // Per-service disk I/O throughput (rootfs/writable layer). Only shown
+        // when cAdvisor has an fs sample for this container.
+        if (d.FsReadBytes.HasValue)
+        {
+            dockerMetrics.Add(Metric("fsRead", "Disk read (5m avg)", "bps", d.FsReadBytes, "B/s"));
+        }
+        if (d.FsWriteBytes.HasValue)
+        {
+            dockerMetrics.Add(Metric("fsWrite", "Disk write (5m avg)", "bps", d.FsWriteBytes, "B/s"));
+        }
+
+        // Health probe latency (ms). Only probed services have a heartbeat
+        // row; the card shows the latest probe, the chart the 5-min
+        // averages (null-filled across down periods).
+        if (latest.Health.TryGetValue(dockerHealthKey, out var dockerHealth) && dockerHealth.LatencyMs.HasValue)
+        {
+            dockerMetrics.Add(Metric("latency", "Latency", "ms", dockerHealth.LatencyMs, "ms"));
+        }
+
+        return new Service
+        {
+            Id = id,
+            Name = n,
+            Group = "containers",
+            Description = description,
+            Status = status,
+            Uptime = latest.Health.ContainsKey(dockerHealthKey) ? uptimeFor(dockerHealthKey) : null,
+            Updated = d.FetchedAt,
+            Metrics = dockerMetrics,
+        };
+    }
+
+    /// <summary>True when the identity has a heartbeat but it is stale (no
+    /// success within the last two fetches) — the "down" signal for probed
+    /// services.</summary>
+    private bool HealthDown(LatestData latest, string key) =>
+        latest.Health.TryGetValue(key, out var last) && last.FetchedAt < DateTime.UtcNow - 2 * options.IntervalDuration;
+
+    /// <summary>Removes every entry whose key is not in the active set (in place).</summary>
+    private static void RemoveInactive<T>(Dictionary<string, T> entries, IReadOnlySet<string> active)
+    {
+        foreach (var key in entries.Keys.Where(k => !active.Contains(k)).ToList())
+        {
+            entries.Remove(key);
+        }
+    }
 
     private static string GroupName(string id) => id switch
     {
