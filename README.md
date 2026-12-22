@@ -203,10 +203,11 @@ It produces five groups:
 System-level metrics (the overview stat cards + activity chart) are
 `system:cpu` (cluster CPU, average across hosts) and `system:gpuUtil`.
 
-Service status is derived from the metric values (e.g. a deployment is
-`degraded` when `restarts > 0`), not from a separate health probe. A
-container shows `degraded` for `ABLSTATUS_RESTART_GRACE` (default 1h) after a
-detected restart, mirroring the k8s grace rule.
+Service status is derived from the metric values: a k8s workload is
+`degraded` when replicas are short, a container shows `degraded` for
+`ABLSTATUS_RESTART_GRACE` (default 1h) after a detected recreate, mirroring
+the k8s grace rule. Labelled services additionally get active down
+detection via health probes — see [Healthchecks](#healthchecks-container-labels).
 
 **History.** Nothing is seeded retroactively: charts start empty and fill up
 from the first tick, with one point per metric persisted at the current
@@ -276,6 +277,94 @@ visible rather than silently showing old green.
 > A future in-cluster **agent** (Kubernetes API + HTTP probes exposing a single
 > `GET /snapshot`) is also a valid alternative to the Prometheus path; it would
 > plug in as another `ICollector` implementation.
+
+---
+
+## Healthchecks (container labels)
+
+Services opt into active health probing with a single container label. The
+collector discovers every labelled container/pod through cAdvisor, probes it
+once per tick, and stores a heartbeat per success — that heartbeat drives the
+service's `down` detection, its rolling uptime % and its latency metric.
+
+### The label
+
+| | |
+|---|---|
+| Label key | `healthcheck.ablstatus.url` |
+| Label value | the service's **base URL** — scheme + host (optionally port), no path, e.g. `https://jellyfin.example` or `http://10.0.0.5:8096` |
+
+cAdvisor exposes container labels with a `container_label_` prefix and
+converts dots to underscores, so the label is discovered in Prometheus as
+`container_label_healthcheck_ablstatus_url` (on both the docker and the
+kubelet cAdvisor jobs — a container/pod without the label is simply not
+probed).
+
+**Docker** — labels are fixed at container creation, so a recreate is needed:
+
+```yaml
+services:
+  jellyfin:
+    labels:
+      healthcheck.ablstatus.url: "https://jellyfin.example"
+```
+
+**Kubernetes** — put it on the pod template's labels; a rollout is needed:
+
+```yaml
+      labels:
+        healthcheck.ablstatus.url: "https://app.example"
+```
+
+### What the service must serve
+
+The collector appends the probe path to the label value:
+
+| Probed entity | Endpoint |
+|---|---|
+| Regular docker container | `<base-url>/ablstatus-health/backend` |
+| `mtls-sidecar-<name>` container | `/ablstatus-health/sidecar` (the sidecar itself) **and** `/ablstatus-health/backend` (the backend it fronts, reported as entity `<name>`) |
+| Kubernetes pod | `<base-url>/ablstatus-health/backend` |
+
+The endpoint must answer **2xx within 1 s** (the probe timeout). Any other
+status, connection error or timeout silently writes no heartbeat for that
+tick — nothing is persisted on failure.
+
+### How detection and status work
+
+1. **Discovery** — every tick the collector queries cAdvisor for containers
+   with a non-empty `container_label_healthcheck_ablstatus_url`:
+   - **docker**: `job=~"cadvisor-docker(-fith)?"` — one probe per labelled
+     container, keyed by container name + host instance.
+   - **kubernetes**: `job="kubelet-cadvisor"` — one probe per labelled pod,
+     but the identity is the **owning workload** (deployment/statefulset,
+     resolved via `kube_pod_info`), so the workload is up as soon as any
+     replica answers. Bare pods without a workload owner are not probed.
+2. **Probing** — plain `GET` with a hard 1 s timeout; 2xx = up. Only
+   successes become heartbeat rows (with the measured latency).
+3. **Status** — a probed service is forced `down` when its last successful
+   heartbeat is older than two collection intervals (default 60 s),
+   overriding the metric-derived status. It also gains a rolling **uptime %**
+   (successful ticks ÷ expected ticks over the retention window) and a
+   **latency** metric. Unlabelled services keep their derived status and
+   show `-` for uptime.
+
+> The probe runs **from the ablstatus host**, so the base URL must be
+> reachable from there — through the same tunnel described in *Keeping it
+> reachable when the homelab is down* if the service lives in the homelab.
+
+### Adding a healthcheck — checklist
+
+1. Serve `GET <base-url>/ablstatus-health/backend` returning 200 while the
+   service is ready (plus `/ablstatus-health/sidecar` if it is an
+   `mtls-sidecar-*` container).
+2. Set `healthcheck.ablstatus.url` on the container (compose `labels:`) or
+   pod (template `labels:`), then recreate/rollout so cAdvisor picks the
+   label up.
+3. Make sure the base URL is reachable from the ablstatus host.
+4. Verify: the service page gains an uptime % and a latency card, and
+   Prometheus has `container_label_healthcheck_ablstatus_url!=""` for the
+   container/pod.
 
 ---
 
