@@ -125,10 +125,18 @@ public class OverviewController(SnapshotReader reader, Store store, CollectorSta
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Where(n => n.Length > 0)
             .ToList();
-        var result = _store.ReadSeries(names, sinceTime.Value)
-            .Select(s => new Series
+
+        // A synced service has no heartbeats of its own, so its latency history
+        // is the target's: redirect the latency series to the target. The
+        // response keeps the requested name (the frontend looks points up by
+        // the name it asked for).
+        var syncTargets = _reader.SyncTargets();
+        var effective = names.Select(n => RedirectSyncedLatency(n, syncTargets)).ToList();
+
+        var result = _store.ReadSeries(effective, sinceTime.Value)
+            .Select((s, i) => new Series
             {
-                Name = s.Name,
+                Name = names[i],
                 Points = Downsample(s.Points, stepSpan),
             })
             .ToList();
@@ -222,5 +230,21 @@ public class OverviewController(SnapshotReader reader, Store store, CollectorSta
         }
 
         return order.Select(k => buckets[k]).ToList();
+    }
+
+    /// <summary>
+    /// Redirects a synced service's latency series to the target's
+    /// ("<c>synced:latency</c>" → "<c>target:latency</c>"). Any other series —
+    /// including the synced service's own infrastructure metrics — is untouched.
+    /// </summary>
+    private static string RedirectSyncedLatency(string name, IReadOnlyDictionary<string, string> syncTargets)
+    {
+        if (syncTargets.Count == 0) return name;
+        var firstColon = name.IndexOf(':');
+        if (firstColon <= 0 || name[(firstColon + 1)..] != "latency") return name;
+        var id = name[..firstColon];
+        return syncTargets.TryGetValue(id, out var target) && !string.IsNullOrEmpty(target)
+            ? target + ":latency"
+            : name;
     }
 }

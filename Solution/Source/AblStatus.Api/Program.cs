@@ -30,6 +30,7 @@ public class Program
         builder.Services.AddSingleton<NoticeFile>();
         builder.Services.AddSingleton<CollectorStatus>();
         builder.Services.AddSingleton<ActiveServices>();
+        builder.Services.AddSingleton<SyncRegistry>();
         builder.Services.AddSingleton<SnapshotReader>();
         builder.Services.AddHttpClient("prometheus", c => c.Timeout = TimeSpan.FromSeconds(10));
         builder.Services.AddSingleton<ICollector>(sp => new PrometheusCollector(
@@ -37,6 +38,7 @@ public class Program
             options.PrometheusUrl,
             sp.GetRequiredService<Store>(),
             sp.GetRequiredService<ActiveServices>(),
+            sp.GetRequiredService<SyncRegistry>(),
             sp.GetRequiredService<ILogger<PrometheusCollector>>()));
         builder.Services.AddHostedService<CollectorService>();
         builder.Services.AddHostedService<PruneService>();

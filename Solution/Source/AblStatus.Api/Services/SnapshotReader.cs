@@ -15,8 +15,21 @@ namespace AblStatus.Api.Services;
 /// no longer reports (e.g. deleted services) are filtered out via
 /// <see cref="ActiveServices"/> — their stored history is kept.
 /// </summary>
-public sealed class SnapshotReader(Store store, AblStatusOptions options, ActiveServices activeServices)
+public sealed class SnapshotReader(Store store, AblStatusOptions options, ActiveServices activeServices, SyncRegistry syncRegistry)
 {
+    // Display-level sync map (synced service id → target service id), rebuilt
+    // by each Read(). The series endpoint reads it to redirect a synced
+    // service's latency history to the target's. Swapped as a whole reference,
+    // so concurrent readers always see a consistent snapshot.
+    private volatile IReadOnlyDictionary<string, string> _syncTargets = new Dictionary<string, string>(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Display-level sync map (synced service id → target service id) from the
+    /// last <see cref="Read"/>. Empty before the first read or when nothing is
+    /// synced.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> SyncTargets() => _syncTargets;
+
     /// <summary>
     /// Builds the current <see cref="Snapshot"/> from the database.
     /// Returns null when no entities have been persisted yet (first run, before
@@ -220,6 +233,9 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
         {
             services.Add(BuildDockerService(d, latest, recentEvents, UptimeFor));
         }
+
+        // ---- healthcheck sync: mirror the referenced service's health ----
+        _syncTargets = ApplySyncedHealth(services, syncRegistry.Get());
 
         // ---- groups + overview ----
         var groupOrder = new[] { "hosts", "kubernetes", "containers", "gpu", "k3s" };
@@ -537,6 +553,70 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
     /// services.</summary>
     private bool HealthDown(LatestData latest, string key) =>
         latest.Health.TryGetValue(key, out var last) && last.FetchedAt < DateTime.UtcNow - 2 * options.IntervalDuration;
+
+    /// <summary>
+    /// Mirrors the referenced service's health display — status, rolling uptime
+    /// and probe latency — onto each synced service. Display time only, nothing
+    /// is persisted. Single hop: the target's own (pre-mirror) values are used,
+    /// so chains and cycles are never followed. A synced service keeps its own
+    /// values when the target is not found or references itself. The synced
+    /// service's own infrastructure metrics (replicas, CPU, RAM, restarts) are
+    /// untouched. Returns the display-level map (synced id → target id) the
+    /// series endpoint uses to redirect the latency history.
+    /// </summary>
+    private static IReadOnlyDictionary<string, string> ApplySyncedHealth(
+        List<Service> services, IReadOnlyDictionary<string, string> syncs)
+    {
+        var targets = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (syncs.Count == 0) return targets;
+
+        // The targets' own health display, captured before any mirror is
+        // applied, so chains and cycles are never followed (single hop).
+        var ownStatus = services.Select(s => s.Status).ToArray();
+        var ownUptime = services.Select(s => s.Uptime).ToArray();
+        var ownLatency = services.Select(s => s.Metrics.FirstOrDefault(m => m.Name == "latency")).ToArray();
+
+        for (int i = 0; i < services.Count; i++)
+        {
+            var svc = services[i];
+
+            // Reconstruct the collector's health identity ("entity:kind:host").
+            string key = svc.Group switch
+            {
+                "containers" => Store.HealthKey(svc.Name, "docker", svc.Description ?? ""),
+                "kubernetes" => Store.HealthKey(svc.Id, "k8s", ""),
+                _ => "",
+            };
+            if (key.Length == 0 || !syncs.TryGetValue(key, out var target) || string.IsNullOrEmpty(target)) continue;
+
+            // Target lookup: same group first, then any service with a matching
+            // id or name; first match wins.
+            int? targetIndex = null;
+            for (int pass = 0; pass < 2 && targetIndex is null; pass++)
+            {
+                for (int j = 0; j < services.Count; j++)
+                {
+                    if (j == i) continue; // self-reference: keep the own values
+                    var t = services[j];
+                    if (pass == 0 && t.Group != svc.Group) continue;
+                    if (t.Id == target || t.Name == target) { targetIndex = j; break; }
+                }
+            }
+
+            if (targetIndex is not { } ti) continue;
+
+            svc.Status = ownStatus[ti];
+            svc.Uptime = ownUptime[ti];
+            if (ownLatency[ti] is { } latency)
+            {
+                svc.Metrics.RemoveAll(m => m.Name == "latency");
+                svc.Metrics.Add(latency);
+            }
+            targets[svc.Id] = services[ti].Id;
+        }
+
+        return targets;
+    }
 
     /// <summary>Removes every entry whose key is not in the active set (in place).</summary>
     private static void RemoveInactive<T>(Dictionary<string, T> entries, IReadOnlySet<string> active)

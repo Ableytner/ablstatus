@@ -21,12 +21,14 @@ public sealed class PrometheusCollector(
     string baseUrl,
     Store store,
     ActiveServices activeServices,
+    SyncRegistry syncRegistry,
     ILogger<PrometheusCollector> logger) : ICollector
 {
     private readonly HttpClient _http = http;
     private readonly string _baseUrl = baseUrl.TrimEnd('/');
     private readonly Store _store = store;
     private readonly ActiveServices _activeServices = activeServices;
+    private readonly SyncRegistry _syncs = syncRegistry;
     private readonly ILogger<PrometheusCollector> _logger = logger;
     // Dedicated probe client: a hard 1 s timeout so a hung endpoint can't stall the tick.
     private readonly HttpClient _probeHttp = new() { Timeout = TimeSpan.FromSeconds(1) };
@@ -95,7 +97,9 @@ public sealed class PrometheusCollector(
 
         // Healthcheck discovery: a container/pod is probed when it carries either
         // `healthcheck.ablstatus.url` (base URL, suffix appended) or
-        // `healthcheck.ablstatus.fullurl` (complete URL, probed as-is).
+        // `healthcheck.ablstatus.fullurl` (complete URL, probed as-is), and is
+        // discovered (not probed) for status mirroring when it carries
+        // `healthcheck.ablstatus.syncwith` (the referenced service's name).
         // Docker: cAdvisor surfaces container labels as `container_label_*`
         // (dots → underscores). Kubernetes: kube-state-metrics exports pod
         // annotations as `kube_pod_annotations` (opt-in via
@@ -104,7 +108,8 @@ public sealed class PrometheusCollector(
         var contHealthQ = QueryAsync(HealthDiscoveryQuery("job=~\"cadvisor-docker(-fith)?\"", "id=~\".system.slice.docker-.*\""), ct);
         var podHealthQ = QueryAsync(
             "kube_pod_annotations{annotation_healthcheck_ablstatus_url!=\"\"}" +
-            " or kube_pod_annotations{annotation_healthcheck_ablstatus_fullurl!=\"\"}", ct);
+            " or kube_pod_annotations{annotation_healthcheck_ablstatus_fullurl!=\"\"}" +
+            " or kube_pod_annotations{annotation_healthcheck_ablstatus_syncwith!=\"\"}", ct);
 
         await Task.WhenAll(
             hostsQ, hostCpuQ, hostRamQ, hostDiskQ, hostCpuCoresQ, hostCpuTotalQ, hostRamTotalQ, hostRamUsedQ, hostDiskTotalQ, hostDiskUsedQ, hostBootQ,
@@ -520,6 +525,9 @@ public sealed class PrometheusCollector(
         // (default 2xx). The Reader decides "down" from a stale/absent heartbeat —
         // nothing is written on failure.
         var probes = new List<ProbeTarget>();
+        // syncwith relationships (health identity → referenced service name),
+        // published in-memory after the tick — never persisted.
+        var syncs = new Dictionary<string, string>(StringComparer.Ordinal);
 
         // docker: one probe per labelled container. A sidecar (mtls-sidecar-<name>)
         // fronts <name> and serves both health endpoints, so it yields two
@@ -535,6 +543,17 @@ public sealed class PrometheusCollector(
             var url = r.Labels.GetValueOrDefault("container_label_healthcheck_ablstatus_url");
             var fullurl = r.Labels.GetValueOrDefault("container_label_healthcheck_ablstatus_fullurl");
             if (string.IsNullOrEmpty(inst) || string.IsNullOrEmpty(name)) continue;
+
+            // syncwith is mutually exclusive with url/fullurl: when both are
+            // present the direct probe wins and the sync relationship is dropped.
+            var syncwith = r.Labels.GetValueOrDefault("container_label_healthcheck_ablstatus_syncwith");
+            if (!string.IsNullOrEmpty(syncwith))
+            {
+                if (!string.IsNullOrEmpty(url) || !string.IsNullOrEmpty(fullurl))
+                    _logger.LogWarning("healthcheck: container '{Name}' sets both healthcheck.ablstatus.syncwith and healthcheck.ablstatus.url/fullurl; ignoring syncwith", name);
+                else
+                    syncs[Store.HealthKey(name!, "docker", inst!)] = syncwith!;
+            }
 
             var expectedStatus = ParseExpectedStatus(r.Labels.GetValueOrDefault("container_label_healthcheck_ablstatus_expectedstatus"), name!, _logger);
 
@@ -560,11 +579,12 @@ public sealed class PrometheusCollector(
             }
         }
 
-        // k8s: probe every pod carrying a healthcheck annotation (one per pod). All
+        // k8s: walk every pod carrying a healthcheck annotation (one per pod). All
         // pods of a workload share the same identity (entity = workload, host =
         // ''), so the workload is "up" when at least one replica answered. Join
         // pod → workload via kube_pod_info. The fullurl annotation is probed as-is
-        // (no suffix); bare pods without a workload owner are not probed.
+        // (no suffix); bare pods without a workload owner are skipped, and a pod
+        // carrying only `syncwith` contributes a sync relationship (no probe).
         var k8sProbeSeen = new HashSet<(string, string)>();
         foreach (var r in podHealth)
         {
@@ -587,6 +607,20 @@ public sealed class PrometheusCollector(
 
             var url = r.Labels.GetValueOrDefault("annotation_healthcheck_ablstatus_url");
             var fullurl = r.Labels.GetValueOrDefault("annotation_healthcheck_ablstatus_fullurl");
+
+            // syncwith is mutually exclusive with url/fullurl: when both are
+            // present the direct probe wins and the sync relationship is dropped.
+            // A pod carrying only syncwith still contributes a relationship (the
+            // probe logic below simply skips it).
+            var syncwith = r.Labels.GetValueOrDefault("annotation_healthcheck_ablstatus_syncwith");
+            if (!string.IsNullOrEmpty(syncwith))
+            {
+                if (!string.IsNullOrEmpty(url) || !string.IsNullOrEmpty(fullurl))
+                    _logger.LogWarning("healthcheck: pod '{Pod}' sets both healthcheck.ablstatus.syncwith and healthcheck.ablstatus.url/fullurl; ignoring syncwith", pod);
+                else
+                    syncs[Store.HealthKey(workload, "k8s", "")] = syncwith!;
+            }
+
             var expectedStatus = ParseExpectedStatus(r.Labels.GetValueOrDefault("annotation_healthcheck_ablstatus_expectedstatus"), pod!, _logger);
 
             string probeUrl;
@@ -645,6 +679,10 @@ public sealed class PrometheusCollector(
         // this fetch — the reader hides everything else. A failed tick never
         // gets here, so the last good snapshot survives a collector outage.
         _activeServices.Update(data);
+
+        // The sync relationships of this tick are display-time only: published
+        // in-memory for the reader, never persisted.
+        _syncs.Update(syncs);
     }
 
     // ------------------------------------------------------------------
@@ -661,16 +699,18 @@ public sealed class PrometheusCollector(
     private static string HealthUrl(string baseUrl, string endpoint) => baseUrl.TrimEnd('/') + endpoint;
 
     /// <summary>
-    /// Discovery query for health-probed docker containers: those carrying either
-    /// <c>healthcheck.ablstatus.url</c> or <c>healthcheck.ablstatus.fullurl</c>
-    /// (cAdvisor exposes container labels as <c>container_label_*</c>, dots →
-    /// underscores). Kubernetes pods are discovered separately via
-    /// <c>kube_pod_annotations</c>.
+    /// Discovery query for health-checked docker containers: those carrying
+    /// <c>healthcheck.ablstatus.url</c>, <c>healthcheck.ablstatus.fullurl</c> or
+    /// <c>healthcheck.ablstatus.syncwith</c> (cAdvisor exposes container labels
+    /// as <c>container_label_*</c>, dots → underscores). Kubernetes pods are
+    /// discovered separately via <c>kube_pod_annotations</c>.
     /// </summary>
     private static string HealthDiscoveryQuery(string jobMatcher, string idMatcher) =>
         "container_memory_working_set_bytes{" + jobMatcher + ", " + idMatcher + ", container_label_healthcheck_ablstatus_url!=\"\"}"
         + " or "
-        + "container_memory_working_set_bytes{" + jobMatcher + ", " + idMatcher + ", container_label_healthcheck_ablstatus_fullurl!=\"\"}";
+        + "container_memory_working_set_bytes{" + jobMatcher + ", " + idMatcher + ", container_label_healthcheck_ablstatus_fullurl!=\"\"}"
+        + " or "
+        + "container_memory_working_set_bytes{" + jobMatcher + ", " + idMatcher + ", container_label_healthcheck_ablstatus_syncwith!=\"\"}";
 
     /// <summary>All codes in the <paramref name="prefix"/> hundred (e.g. 2 → 200-299).</summary>
     private static HashSet<int> BuildHundred(int prefix)

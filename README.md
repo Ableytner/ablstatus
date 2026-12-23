@@ -288,7 +288,8 @@ not contain the `:` and `/` a URL needs, so annotations (arbitrary strings) are
 used there. The collector discovers every labelled container / annotated pod,
 probes it once per tick, and stores a heartbeat per success — that heartbeat
 drives the service's `down` detection, its rolling uptime % and its latency
-metric.
+metric. The `syncwith` key is the exception: it opts out of probing — the
+service displays the status, uptime % and latency of another service instead.
 
 ### The healthcheck keys
 
@@ -297,11 +298,26 @@ metric.
 | `healthcheck.ablstatus.url` | the service's **base URL** — scheme + host (optionally port), no path, e.g. `https://jellyfin.example` or `http://10.0.0.5:8096` | The collector appends `/ablstatus-health/backend` (or the sidecar endpoints) to it. |
 | `healthcheck.ablstatus.fullurl` | a **complete** URL including subpath, e.g. `https://couchdb.example/_up` | Probed **as-is** — nothing is appended. Takes precedence over `url` and bypasses the sidecar dual-probe (a sidecar carrying `fullurl` is probed once, as a normal service). |
 | `healthcheck.ablstatus.expectedstatus` | comma-separated status codes / `Nxx` wildcards, e.g. `401` or `2xx,404` | Which response codes count as "up". Defaults to `2xx` when absent. Malformed tokens are logged and ignored; if nothing valid remains it falls back to `2xx`. |
+| `healthcheck.ablstatus.syncwith` | the name of another service on this dashboard, e.g. `ablapi` | The service displays the referenced service's **status, uptime % and latency** (its own infrastructure metrics are unaffected). Resolved at display time — no probe runs and nothing is stored for the synced service. Mutually exclusive with `url`/`fullurl` (see below). |
 
 A container/pod is probed when it carries `url` **or** `fullurl`;
 `expectedstatus` alone does not trigger a probe. Setting both `url` and
 `fullurl` is undefined behavior — the collector logs a warning and probes
-`fullurl` only.
+`fullurl` only. `syncwith` is a separate, non-probing mode: the entity is
+discovered (so the relationship reaches the dashboard) but never probed. It
+is mutually exclusive with `url`/`fullurl` — when both are set the collector
+logs a warning, probes the URL as usual and ignores `syncwith`.
+
+`syncwith` mirrors the referenced service's **health display** — status,
+rolling uptime % and probe latency (stat card and chart) — onto the synced
+service, at display time only: the relationship is passed in-memory from the
+collector to the reader each tick and is never persisted. The mirror is a
+single hop — the target's own computed values are used, so chains and cycles
+are never followed — and the synced service keeps its own values when the
+target is missing or references itself. Its own infrastructure metrics
+(replicas, CPU, RAM, restarts) are unaffected. Removing the annotation stops
+the mirror on the next successful tick; after an app restart the mirror is
+inactive until the first tick lands.
 
 How the keys reach Prometheus differs per platform:
 
@@ -310,10 +326,11 @@ How the keys reach Prometheus differs per platform:
   `container_label_healthcheck_ablstatus_url` etc. on the docker cAdvisor job.
 - **Kubernetes** — annotations are only exported when opted in. Add the keys to
   kube-state-metrics' `--metric-annotations-allowlist` (e.g.
-  `pods=[healthcheck.ablstatus.fullurl,healthcheck.ablstatus.expectedstatus]`)
+  `pods=[healthcheck.ablstatus.fullurl,healthcheck.ablstatus.expectedstatus,healthcheck.ablstatus.syncwith]`)
   and they surface as `kube_pod_annotations` series with one label per allowed
   annotation: `annotation_healthcheck_ablstatus_fullurl` etc. (dots →
-  underscores). Without the allowlist entry the pod is simply not probed.
+  underscores). Without the allowlist entry the pod is simply not probed (or
+  synced).
 
 **Docker** — labels are fixed at container creation, so a recreate is needed:
 
@@ -326,6 +343,9 @@ services:
     labels:
       healthcheck.ablstatus.fullurl: "https://couchdb.example/_up"
       healthcheck.ablstatus.expectedstatus: "401"
+  edge-proxy:
+    labels:
+      healthcheck.ablstatus.syncwith: "ablapi"
 ```
 
 **Kubernetes** — put them on the pod template's **annotations** (not labels —
@@ -335,6 +355,8 @@ label values reject URLs); a rollout is needed:
       annotations:
         healthcheck.ablstatus.fullurl: "https://couchdb.example/_up"
         healthcheck.ablstatus.expectedstatus: "401"
+        # …or, to mirror another service's status instead of probing:
+        # healthcheck.ablstatus.syncwith: "ablapi"
 ```
 
 ### What the service must serve
@@ -364,16 +386,20 @@ nothing is persisted on failure.
 
 1. **Discovery** — every tick the collector queries Prometheus:
    - **docker**: cAdvisor for containers with a non-empty
-     `container_label_healthcheck_ablstatus_url` **or**
-     `container_label_healthcheck_ablstatus_fullurl`
+     `container_label_healthcheck_ablstatus_url`,
+     `container_label_healthcheck_ablstatus_fullurl` **or**
+     `container_label_healthcheck_ablstatus_syncwith`
      (`job=~"cadvisor-docker(-fith)?"`) — one probe per labelled container,
-     keyed by container name + host instance.
+     keyed by container name + host instance; `syncwith` containers are
+     discovered for status mirroring only (no probe).
    - **kubernetes**: `kube_pod_annotations` for pods with a non-empty
-     `annotation_healthcheck_ablstatus_url` **or**
-     `annotation_healthcheck_ablstatus_fullurl` — one probe per annotated pod,
-     but the identity is the **owning workload** (deployment/statefulset,
+     `annotation_healthcheck_ablstatus_url`,
+     `annotation_healthcheck_ablstatus_fullurl` **or**
+     `annotation_healthcheck_ablstatus_syncwith` — one probe per annotated
+     pod, but the identity is the **owning workload** (deployment/statefulset,
      resolved via `kube_pod_info`), so the workload is up as soon as any
-     replica answers. Bare pods without a workload owner are not probed.
+     replica answers. Bare pods without a workload owner are not probed (and
+     not synced); a `syncwith` annotation mirrors the owning workload's status.
 2. **Probing** — plain `GET` with a hard 1 s timeout; an expected status = up.
    Only successes become heartbeat rows (with the measured latency).
 3. **Status** — a probed service is forced `down` when its last successful
@@ -382,6 +408,10 @@ nothing is persisted on failure.
    (successful ticks ÷ expected ticks over the retention window) and a
    **latency** metric. Unlabelled services keep their derived status and
    show `-` for uptime.
+4. **Sync** — a service carrying `syncwith` displays the referenced service's
+   status, uptime % and latency instead of its own (see [The healthcheck
+   keys](#the-healthcheck-keys)); the mirror is applied when the snapshot is
+   read, so group and overall statuses reflect it too.
 
 > The probe runs **from the ablstatus host**, so the base URL must be
 > reachable from there — through the same tunnel described in *Keeping it
@@ -393,7 +423,8 @@ nothing is persisted on failure.
    service is ready (plus `/ablstatus-health/sidecar` if it is an
    `mtls-sidecar-*` container) — **or**, if the service can't expose an
    unauthenticated health endpoint, pick any real endpoint and use `fullurl`
-   + `expectedstatus` instead.
+   + `expectedstatus` instead — **or** set `syncwith` to mirror another
+   service's status (no endpoint or probe needed).
 2. Set the key(s) on the container (compose `labels:`) or pod (template
    `annotations:` — Kubernetes label values can't hold a URL), then
    recreate/rollout. On Kubernetes the keys must also be in kube-state-metrics'
