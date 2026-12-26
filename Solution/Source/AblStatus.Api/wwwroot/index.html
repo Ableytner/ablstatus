@@ -34,15 +34,17 @@
 
     <section class="stats" id="stats"></section>
 
+    <div class="range-bar" id="range-bar">
+      <span class="meta">history</span>
+      <span id="range-pick"></span>
+    </div>
+
     <section class="cluster">
       <div class="cluster-row">
         <div class="panel">
           <div class="panel-head">
             <h2>Cluster CPU</h2>
-            <div class="head-right">
-              <div class="range-pick" id="cpu-range"></div>
-              <span class="meta">cluster · %</span>
-            </div>
+            <span class="meta">cluster · %</span>
           </div>
           <div class="panel-body">
             <div id="chart-cpu" style="height:180px"></div>
@@ -51,27 +53,24 @@
         </div>
         <div class="panel">
           <div class="panel-head">
-            <h2>Cluster CPU per service</h2>
-            <span class="meta">top 10 · cores</span>
+            <h2>Cluster memory</h2>
+            <span class="meta">cluster · %</span>
           </div>
           <div class="panel-body">
-            <div id="chart-cpu-svc" style="height:180px"></div>
-            <div class="legend" id="chart-cpu-svc-legend" style="margin-top:10px"></div>
+            <div id="chart-ram" style="height:180px"></div>
+            <div class="legend" id="chart-ram-legend" style="margin-top:10px"></div>
           </div>
         </div>
       </div>
       <div class="cluster-row">
         <div class="panel">
           <div class="panel-head">
-            <h2>Cluster memory</h2>
-            <div class="head-right">
-              <div class="range-pick" id="ram-range"></div>
-              <span class="meta">cluster · %</span>
-            </div>
+            <h2>Cluster CPU per service</h2>
+            <span class="meta">top 10 · cores</span>
           </div>
           <div class="panel-body">
-            <div id="chart-ram" style="height:180px"></div>
-            <div class="legend" id="chart-ram-legend" style="margin-top:10px"></div>
+            <div id="chart-cpu-svc" style="height:180px"></div>
+            <div class="legend" id="chart-cpu-svc-legend" style="margin-top:10px"></div>
           </div>
         </div>
         <div class="panel">

@@ -100,7 +100,7 @@
   // ---------- events ----------
   // The events panel above the charts: the newest `eventsShown` events
   // (newest first), refreshed on the same cadence as the cards/charts.
-  // "Load next 50" fetches one row beyond the visible range, so the button
+  // "Load next" fetches one row beyond the visible range, so the button
   // only shows when there are actually more events to load; `eventsShown`
   // survives refreshes (an expanded list stays expanded).
   const EVENTS_PAGE = 50;
@@ -125,25 +125,21 @@
       const rows = events.slice(0, eventsShown);
       const table = rows.length
         ? `<table class="svc">
-            <thead><tr><th>Event</th><th>Time</th><th class="num">Count</th></tr></thead>
+            <thead><tr><th>Event</th><th class="num">Time</th><th class="num">Count</th></tr></thead>
             <tbody>${rows.map((e) => `
               <tr>
                 <td>${esc(e.type)}</td>
-                <td class="mono" title="${esc(ago(e.occurredAt))}">${esc(fmtEventTime(e.occurredAt))}</td>
+                <td class="num mono" title="${esc(ago(e.occurredAt))}">${esc(fmtEventTime(e.occurredAt))}</td>
                 <td class="num mono">${e.counter}</td>
               </tr>`).join("")}
             </tbody>
           </table>`
-        : '<div class="empty">no events</div>';
+        : '<div class="empty compact">no events</div>';
       box.innerHTML = `
         <section class="panel">
-          <div class="panel-head">
-            <h2>Events</h2>
-            <span class="meta">newest first</span>
-          </div>
           <div class="panel-body">
             ${table}
-            ${hasMore ? `<div style="text-align:center;margin-top:14px"><button class="btn" id="events-more" type="button">Load next ${EVENTS_PAGE}</button></div>` : ""}
+            ${hasMore ? `<div style="text-align:center;margin-top:14px"><button class="btn" id="events-more" type="button">Load next</button></div>` : ""}
           </div>
         </section>`;
       const more = document.getElementById("events-more");

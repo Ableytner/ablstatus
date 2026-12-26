@@ -28,10 +28,14 @@
   };
 
   // Config from /api/v1/config (retention window); fetched once at init.
+  // RANGES is built from it: the second range is always the full retention.
   let CONFIG = null;
+  let RANGES = [];
   let lastUpdatedAt = null;
-  let cpuRange = "24h";
-  let ramRange = "24h";
+  let range = "24h";
+  // Latest snapshot; range-picker clicks re-render the charts from it.
+  let lastOverview = null;
+  let lastServices = [];
   // Per-group column sort state. key = group id; value = { col, dir }
   // where dir is 1 (asc), -1 (desc) or 0 (default order).
   const sortState = {};
@@ -299,16 +303,18 @@
     return (ov.systemMetrics || []).find((m) => m.name === name) || null;
   }
 
-  function renderRangePick(el, current, onPick) {
-    if (!el) return;
-    // The second range is the full retention window; drop it when it equals
-    // the 24h range (retention configured to exactly 24h).
-    const ranges = [["24h", "24h"]];
-    if (CONFIG.retention !== "24h") ranges.push([CONFIG.retention, CONFIG.retention]);
-    el.innerHTML = ranges.map(([k, l]) =>
-      `<button data-r="${k}" class="${k === current ? "active" : ""}">${l}</button>`).join("");
-    el.querySelectorAll("button").forEach((b) =>
-      b.addEventListener("click", () => onPick(b.dataset.r)));
+  function addRangePicker() {
+    const pick = document.getElementById("range-pick");
+    if (!pick) return;
+    pick.innerHTML = RANGES.map((r) =>
+      `<button class="btn ${r.key === range ? "primary" : ""}" data-range="${r.key}" style="padding:5px 12px;font-size:12.5px;margin-left:6px">${r.label}</button>`
+    ).join("");
+    pick.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+      if (b.dataset.range === range) return;
+      range = b.dataset.range;
+      pick.querySelectorAll("button").forEach((x) => x.classList.toggle("primary", x === b));
+      loadClusterCharts();
+    }));
   }
 
   /** Load a single-series area chart (Cluster CPU / Cluster memory). */
@@ -476,33 +482,25 @@
     }
   }
 
-  async function loadClusterCharts(ov, services) {
-    // range pickers
-    renderRangePick(document.getElementById("cpu-range"), cpuRange, (r) => {
-      if (r === cpuRange) return;
-      cpuRange = r;
-      loadClusterCharts(ov, services);
-    });
-    renderRangePick(document.getElementById("ram-range"), ramRange, (r) => {
-      if (r === ramRange) return;
-      ramRange = r;
-      loadClusterCharts(ov, services);
-    });
+  async function loadClusterCharts() {
+    if (!lastOverview) return;
+    const ov = lastOverview;
+    const services = lastServices;
 
-    // Row 1: cluster CPU (single) + top-10 services by CPU (overlay).
-    // Row 2: cluster memory (single, GiB) + top-10 services by RAM (overlay, GiB).
+    // Row 1: cluster CPU (single) + cluster memory (single, GiB).
+    // Row 2: top-10 services by CPU (overlay, cores) + top-10 by RAM (overlay, GiB).
     // Row 3: per-host CPU (%) + per-host memory (%) overlays. Each line is a
     // host's own percentage (<host>:cpu / <host>:ram); the hover tooltip shows
     // the real cores / GiB behind it (system:cpuByHost / system:ramByHost).
     const hosts = (ov.groups || []).find((g) => g.id === "hosts");
     const hostSvcs = hosts ? hosts.services : [];
     await Promise.all([
-      loadSingleChart({ box: "chart-cpu", legend: "chart-cpu-legend", series: "system:cpu", metric: findSys(ov, "cpu"), since: cpuRange, height: 180, fmt: FMT.pct, tipKeys: ["system:cpuCores", "system:cpuTotal"], tipFmt: [FMT.cores.fmt, FMT.cores.fmt] }),
-      loadSvcOverlay({ box: "chart-cpu-svc", legend: "chart-cpu-svc-legend", services, metricName: "cpu", format: "cores", since: "24h", height: 180, fmt: FMT.cores, top: 10 }),
-      loadSingleChart({ box: "chart-ram", legend: "chart-ram-legend", series: "system:ram", metric: findSys(ov, "ram"), since: ramRange, height: 180, gradId: "gradRam", fmt: FMT.pct, pctOf: "system:ramTotal", tipKeys: ["system:ram", "system:ramTotal"], tipFmt: [FMT.gib.fmt, FMT.gib.fmt] }),
-      loadSvcOverlay({ box: "chart-ram-svc", legend: "chart-ram-svc-legend", services, metricName: "ram", format: "bytes", since: "24h", height: 180, fmt: FMT.gibB, top: 10 }),
-      loadHostOverlay({ box: "chart-cpu-host", legend: "chart-cpu-host-legend", hosts: hostSvcs, metricName: "cpu", since: cpuRange, height: 180, fmt: FMT.pct, tipSeriesFor: (s) => "system:cpuByHost:" + s.id, tipFmt: FMT.cores.fmt }),
-      loadHostOverlay({ box: "chart-ram-host", legend: "chart-ram-host-legend", hosts: hostSvcs, metricName: "ram", since: ramRange, height: 180, fmt: FMT.pct, tipSeriesFor: (s) => "system:ramByHost:" + s.id, tipFmt: FMT.gibB.fmt, gradId: "gradRamHost" }),
+      loadSingleChart({ box: "chart-cpu", legend: "chart-cpu-legend", series: "system:cpu", metric: findSys(ov, "cpu"), since: range, height: 180, fmt: FMT.pct, tipKeys: ["system:cpuCores", "system:cpuTotal"], tipFmt: [FMT.cores.fmt, FMT.cores.fmt] }),
+      loadSvcOverlay({ box: "chart-cpu-svc", legend: "chart-cpu-svc-legend", services, metricName: "cpu", format: "cores", since: range, height: 180, fmt: FMT.cores, top: 10 }),
+      loadSingleChart({ box: "chart-ram", legend: "chart-ram-legend", series: "system:ram", metric: findSys(ov, "ram"), since: range, height: 180, gradId: "gradRam", fmt: FMT.pct, pctOf: "system:ramTotal", tipKeys: ["system:ram", "system:ramTotal"], tipFmt: [FMT.gib.fmt, FMT.gib.fmt] }),
+      loadSvcOverlay({ box: "chart-ram-svc", legend: "chart-ram-svc-legend", services, metricName: "ram", format: "bytes", since: range, height: 180, fmt: FMT.gibB, top: 10 }),
+      loadHostOverlay({ box: "chart-cpu-host", legend: "chart-cpu-host-legend", hosts: hostSvcs, metricName: "cpu", since: range, height: 180, fmt: FMT.pct, tipSeriesFor: (s) => "system:cpuByHost:" + s.id, tipFmt: FMT.cores.fmt }),
+      loadHostOverlay({ box: "chart-ram-host", legend: "chart-ram-host-legend", hosts: hostSvcs, metricName: "ram", since: range, height: 180, fmt: FMT.pct, tipSeriesFor: (s) => "system:ramByHost:" + s.id, tipFmt: FMT.gibB.fmt, gradId: "gradRamHost" }),
     ]);
   }
 
@@ -520,7 +518,9 @@
       renderGroups(ov);
       lastUpdatedAt = Date.now();
       tickUpdated();
-      loadClusterCharts(ov, services);
+      lastOverview = ov;
+      lastServices = services;
+      loadClusterCharts();
     } catch (e) {
       const top = document.getElementById("updated");
       if (top) top.textContent = "error loading data";
@@ -532,6 +532,13 @@
     // derived from this, so a failure must abort init (blank page) rather
     // than silently render wrong windows.
     CONFIG = await fetch(API + "/config").then((r) => r.json());
+    // The second range is the full retention window; drop it when it equals
+    // the 24h range (retention configured to exactly 24h).
+    RANGES = [{ key: "24h", label: "24h" }];
+    if (CONFIG.retention !== "24h") {
+      RANGES.push({ key: CONFIG.retention, label: CONFIG.retention });
+    }
+    addRangePicker();
     await loadNotice();
     await refresh();
     setInterval(refresh, REFRESH_MS);
