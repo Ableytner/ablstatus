@@ -499,13 +499,11 @@ public sealed class Store : IDisposable
     /// <see cref="Series"/> per requested name (in request order). Unknown names
     /// yield an empty series. Ticks are bucketed into 5-minute windows at read
     /// time: gauge columns are averaged across the ticks in a window, cumulative
-    /// counters (token totals) take the window's last value. Event series
-    /// (restarts/recreates) are the running SUM of event counters. Table series
-    /// are grid-filled: every 5-minute bucket from `since` to now carries a
-    /// point, and buckets with no row are null (a missing-metric period the
-    /// frontend breaks the line across and shades). Each point is
-    /// one 5-minute bucket, so the caller's Downsample is a no-op for the
-    /// default 5m step.
+    /// counters (token totals) take the window's last value. Series are
+    /// grid-filled: every 5-minute bucket from `since` to now carries a point,
+    /// and buckets with no row are null (a missing-metric period the frontend
+    /// breaks the line across and shades). Each point is one 5-minute bucket,
+    /// so the caller's Downsample is a no-op for the default 5m step.
     /// </summary>
     public List<Series> ReadSeries(IReadOnlyList<string> names, DateTime since)
     {
@@ -522,110 +520,71 @@ public sealed class Store : IDisposable
                 continue;
             }
 
-            if (target.EventType is not null)
+            string sql;
+            if (target.Where.Length == 0 && target.Agg is null)
             {
-                // Cumulative event series (k8s restarts, docker recreates): a step
-                // line of the running total of counters for this identity. A
-                // baseline point at `since` and a hold point at `now` bracket the
-                // in-range events. $since limits which event points are shown,
-                // not what is summed.
-                using var cmd = db.CreateCommand();
-                cmd.CommandText =
-                    "SELECT e.occurred_at, " +
-                    "(SELECT SUM(e2.counter) FROM events e2 WHERE e2.entity = e.entity AND e2.kind = e.kind AND e2.host IS e.host AND e2.type = e.type AND e2.occurred_at <= e.occurred_at) AS v " +
-                    "FROM events e WHERE " + target.EventWhere + " AND e.type = $etype AND e.occurred_at >= $since ORDER BY e.occurred_at ASC;";
-                AddEventParams(cmd, target);
-                cmd.Parameters.AddWithValue("$etype", target.EventType);
-                cmd.Parameters.AddWithValue("$since", since.ToUniversalTime().ToString("o"));
-
-                var eventPoints = new List<MetricPoint>();
-                using (var reader = cmd.ExecuteReader())
-                {
-                    while (reader.Read())
-                    {
-                        if (reader.IsDBNull(1)) continue;
-                        eventPoints.Add(new MetricPoint { Timestamp = ParseTs(reader, 0), Value = reader.GetDouble(1) });
-                    }
-                }
-                // The first event's running total already includes every event
-                // before `since`, so the baseline (the value at `since`) is that
-                // total minus the counters of the events at the first timestamp.
-                var baseline = eventPoints.Count == 0
-                    ? ReadEventCounter(db, target, since, inclusive: false)
-                    : eventPoints[0].Value - ReadEventCounter(db, target, eventPoints[0].Timestamp, inclusive: true);
-                var now = DateTime.UtcNow;
-                series.Points.Add(new MetricPoint { Timestamp = since, Value = baseline });
-                series.Points.AddRange(eventPoints);
-                series.Points.Add(new MetricPoint { Timestamp = now, Value = eventPoints.Count > 0 ? eventPoints[^1].Value : baseline });
+                // Single un-keyed entity (k3s): one row per tick, no identity.
+                // The bucket value is the aggregate over the ticks in the window.
+                sql =
+                    "SELECT " + BucketExpr + " AS bucket, " + InnerAggExpr(target.Column) + "(" + ColumnExpr(target.Column) + ") AS v " +
+                    $"FROM {target.Table} WHERE fetched_at >= $since " +
+                    "GROUP BY bucket ORDER BY bucket ASC;";
+            }
+            else if (target.Where.Length == 0)
+            {
+                // Cross-entity series (system over hosts, gpu over gpus,
+                // tokens summed over suppliers): per-entity bucket value first
+                // (gauge average / counter last), then the cross-entity
+                // aggregate over those per-entity values — so a SUM is not
+                // multiplied by the number of ticks in the window.
+                sql =
+                    "SELECT bucket, " + AggExpr("v", target.Agg) + " AS v FROM (" +
+                    "SELECT bucket, " + target.GroupBy + ", " + InnerAggExpr(target.Column) + "(col) AS v FROM (" +
+                    $"SELECT {BucketExpr} AS bucket, {target.GroupBy}, {ColumnExpr(target.Column)} AS col FROM {target.Table} WHERE fetched_at >= $since" +
+                    $") GROUP BY bucket, {target.GroupBy}" +
+                    ") GROUP BY bucket ORDER BY bucket ASC;";
             }
             else
             {
-                string sql;
-                if (target.Where.Length == 0 && target.Agg is null)
-                {
-                    // Single un-keyed entity (k3s): one row per tick, no identity.
-                    // The bucket value is the aggregate over the ticks in the window.
-                    sql =
-                        "SELECT " + BucketExpr + " AS bucket, " + InnerAggExpr(target.Column) + "(" + ColumnExpr(target.Column) + ") AS v " +
-                        $"FROM {target.Table} WHERE fetched_at >= $since " +
-                        "GROUP BY bucket ORDER BY bucket ASC;";
-                }
-                else if (target.Where.Length == 0)
-                {
-                    // Cross-entity series (system over hosts, gpu over gpus,
-                    // tokens summed over suppliers): per-entity bucket value first
-                    // (gauge average / counter last), then the cross-entity
-                    // aggregate over those per-entity values — so a SUM is not
-                    // multiplied by the number of ticks in the window.
-                    sql =
-                        "SELECT bucket, " + AggExpr("v", target.Agg) + " AS v FROM (" +
-                        "SELECT bucket, " + target.GroupBy + ", " + InnerAggExpr(target.Column) + "(col) AS v FROM (" +
-                        $"SELECT {BucketExpr} AS bucket, {target.GroupBy}, {ColumnExpr(target.Column)} AS col FROM {target.Table} WHERE fetched_at >= $since" +
-                        $") GROUP BY bucket, {target.GroupBy}" +
-                        ") GROUP BY bucket ORDER BY bucket ASC;";
-                }
-                else
-                {
-                    // Per-entity series: one point per 5-minute bucket.
-                    sql =
-                        "SELECT " + BucketExpr + " AS bucket, " + InnerAggExpr(target.Column) + "(" + ColumnExpr(target.Column) + ") AS v " +
-                        $"FROM {target.Table} WHERE {target.Where} AND fetched_at >= $since " +
-                        "GROUP BY bucket ORDER BY bucket ASC;";
-                }
-                using var cmd = db.CreateCommand();
-                cmd.CommandText = sql;
-                AddTargetParams(cmd, target);
-                cmd.Parameters.AddWithValue("$since", since.ToUniversalTime().ToString("o"));
-
-                using var reader = cmd.ExecuteReader();
-                while (reader.Read())
-                {
-                    if (reader.IsDBNull(1)) continue;
-                    series.Points.Add(new MetricPoint
-                    {
-                        Timestamp = ParseBucketTs(reader.GetString(0)),
-                        Value = reader.GetDouble(1),
-                    });
-                }
-
-                // Grid-fill: one point per 5-minute bucket from the bucket
-                // containing `since` to the current bucket (inclusive). Buckets
-                // the query didn't return are null points — a missing-metric
-                // period (service down, collector outage); the frontend breaks
-                // the line across them and shades them as down-bands.
-                var have = new HashSet<DateTime>(series.Points.Select(p => p.Timestamp));
-                var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-                var first = epoch + TimeSpan.FromSeconds(Math.Floor((since.ToUniversalTime() - epoch).TotalSeconds / 300) * 300);
-                var last = epoch + TimeSpan.FromSeconds(Math.Floor((DateTime.UtcNow - epoch).TotalSeconds / 300) * 300);
-                for (var t = first; t <= last; t += TimeSpan.FromMinutes(5))
-                {
-                    if (!have.Contains(t))
-                    {
-                        series.Points.Add(new MetricPoint { Timestamp = t, Value = null });
-                    }
-                }
-                series.Points.Sort((a, b) => a.Timestamp.CompareTo(b.Timestamp));
+                // Per-entity series: one point per 5-minute bucket.
+                sql =
+                    "SELECT " + BucketExpr + " AS bucket, " + InnerAggExpr(target.Column) + "(" + ColumnExpr(target.Column) + ") AS v " +
+                    $"FROM {target.Table} WHERE {target.Where} AND fetched_at >= $since " +
+                    "GROUP BY bucket ORDER BY bucket ASC;";
             }
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = sql;
+            AddTargetParams(cmd, target);
+            cmd.Parameters.AddWithValue("$since", since.ToUniversalTime().ToString("o"));
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (reader.IsDBNull(1)) continue;
+                series.Points.Add(new MetricPoint
+                {
+                    Timestamp = ParseBucketTs(reader.GetString(0)),
+                    Value = reader.GetDouble(1),
+                });
+            }
+
+            // Grid-fill: one point per 5-minute bucket from the bucket
+            // containing `since` to the current bucket (inclusive). Buckets
+            // the query didn't return are null points — a missing-metric
+            // period (service down, collector outage); the frontend breaks
+            // the line across them and shades them as down-bands.
+            var have = new HashSet<DateTime>(series.Points.Select(p => p.Timestamp));
+            var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var first = epoch + TimeSpan.FromSeconds(Math.Floor((since.ToUniversalTime() - epoch).TotalSeconds / 300) * 300);
+            var last = epoch + TimeSpan.FromSeconds(Math.Floor((DateTime.UtcNow - epoch).TotalSeconds / 300) * 300);
+            for (var t = first; t <= last; t += TimeSpan.FromMinutes(5))
+            {
+                if (!have.Contains(t))
+                {
+                    series.Points.Add(new MetricPoint { Timestamp = t, Value = null });
+                }
+            }
+            series.Points.Sort((a, b) => a.Timestamp.CompareTo(b.Timestamp));
         }
 
         return result;
@@ -662,19 +621,39 @@ public sealed class Store : IDisposable
         DateTime.Parse(s, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal);
 
     /// <summary>
-    /// The sum of event counters for an identity, strictly before (or, when
-    /// <paramref name="inclusive"/>, up to and including) <paramref name="bound"/>.
-    /// Anchors the baseline of a cumulative event series.
+    /// Events for one identity, newest first (at most <paramref name="limit"/>
+    /// rows). The events table is keyed by entity: k8s workloads, hosts and the
+    /// k3s cluster match on entity alone; docker identities may additionally
+    /// carry their host (frontend ids of the form "instance+name").
     /// </summary>
-    private static double ReadEventCounter(SqliteConnection db, SeriesTarget target, DateTime bound, bool inclusive)
+    public List<EventRow> ReadEvents(string entity, string? host, int limit)
     {
+        var result = new List<EventRow>();
+        using var db = Connect();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT COALESCE(SUM(counter), 0) FROM events WHERE " + target.EventWhere + " AND type = $etype AND occurred_at " +
-                         (inclusive ? "<= $b" : "< $b") + ";";
-        AddEventParams(cmd, target);
-        cmd.Parameters.AddWithValue("$etype", target.EventType!);
-        cmd.Parameters.AddWithValue("$b", bound.ToUniversalTime().ToString("o"));
-        return Convert.ToDouble(cmd.ExecuteScalar() ?? 0d);
+        cmd.CommandText = host is null
+            ? "SELECT entity, kind, host, occurred_at, type, counter FROM events WHERE entity = $e ORDER BY occurred_at DESC LIMIT $l;"
+            : "SELECT entity, kind, host, occurred_at, type, counter FROM events WHERE entity = $e AND host = $h ORDER BY occurred_at DESC LIMIT $l;";
+        cmd.Parameters.AddWithValue("$e", entity);
+        if (host is not null)
+        {
+            cmd.Parameters.AddWithValue("$h", host);
+        }
+        cmd.Parameters.AddWithValue("$l", limit);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            result.Add(new EventRow
+            {
+                Entity = reader.GetString(0),
+                Kind = reader.GetString(1),
+                Host = reader.IsDBNull(2) ? null : reader.GetString(2),
+                OccurredAt = ParseTs(reader, 3),
+                Type = reader.GetString(4),
+                Counter = reader.GetInt32(5),
+            });
+        }
+        return result;
     }
 
     // ------------------------------------------------------------------
@@ -717,11 +696,10 @@ public sealed class Store : IDisposable
     private const string Max = "max";
 
     /// <summary>
-    /// The resolved backing of a frontend series name: either a bucketed table
-    /// query (Table/Column/Where/GroupBy/Agg) or a cumulative event query
-    /// (EventWhere/EventType). Frontend ids are bare (host = display name, k8s =
-    /// workload name, docker = container name, "gpu", "k3s"); the resolver maps
-    /// them onto the normalized identity columns directly.
+    /// The resolved backing of a frontend series name: a bucketed table query
+    /// (Table/Column/Where/GroupBy/Agg). Frontend ids are bare (host = display
+    /// name, k8s = workload name, docker = container name, "gpu", "k3s"); the
+    /// resolver maps them onto the normalized identity columns directly.
     /// </summary>
     private struct SeriesTarget
     {
@@ -737,10 +715,6 @@ public sealed class Store : IDisposable
         public string GroupBy;
         /// <summary>Cross-entity SQL aggregate ("sum"/"avg"/"max"), or null for a plain per-entity value.</summary>
         public string? Agg;
-        /// <summary>Event identity WHERE fragment (for cumulative event series), or "" for table series.</summary>
-        public string EventWhere;
-        /// <summary>Event type filter (for cumulative event series), or null for table series.</summary>
-        public string? EventType;
     }
 
     private static void AddTargetParams(SqliteCommand cmd, SeriesTarget t)
@@ -751,19 +725,11 @@ public sealed class Store : IDisposable
         }
     }
 
-    private static void AddEventParams(SqliteCommand cmd, SeriesTarget t)
-    {
-        for (var i = 0; i < t.ParamNames.Length; i++)
-        {
-            cmd.Parameters.AddWithValue(t.ParamNames[i], t.ParamValues[i]);
-        }
-    }
-
     /// <summary>
     /// Maps a frontend series name to the table/column/identity that backs it.
     /// Returns false when the name is unknown. Service-shaped ids (cpu/ram/
-    /// restarts/replicas) are disambiguated by probing the DB on the identity
-    /// columns: k8s workloads first, then docker containers, then host fallback.
+    /// replicas) are disambiguated by probing the DB on the identity columns:
+    /// k8s workloads first, then docker containers, then host fallback.
     /// </summary>
     private bool TryResolveSeries(SqliteConnection db, string name, out SeriesTarget target)
     {
@@ -931,7 +897,7 @@ public sealed class Store : IDisposable
             // Service-shaped series (k8s + docker). The frontend id is the bare
             // name; disambiguate by probing the DB on the identity columns —
             // k8s workloads first, then docker containers, then host fallback.
-            if (metric is "cpu" or "ram" or "restarts" or "replicas" or "fsRead" or "fsWrite")
+            if (metric is "cpu" or "ram" or "replicas" or "fsRead" or "fsWrite")
             {
                 if (metric == "replicas")
                 {
@@ -953,35 +919,20 @@ public sealed class Store : IDisposable
                     _ => "fs_write_bytes",
                 };
 
-                // cpu / ram / restarts / fsRead / fsWrite: prefer k8s, then docker.
+                // cpu / ram / fsRead / fsWrite: prefer k8s, then docker.
                 if (K8sExists(db, id))
                 {
-                    if (metric == "restarts")
-                    {
-                        // k8s restarts are not stored; the series is the
-                        // cumulative sum of 'restart' events for this workload.
-                        target = EventTarget("kind = 'k8s' AND entity = $a", new[] { "$a", id }, "restart");
-                        return true;
-                    }
                     target = TableTarget("\"kubernetes-services\"", column, "workload = $a", "$a", id);
                     return true;
                 }
                 if (DockerExists(db, id))
                 {
-                    if (metric == "restarts")
-                    {
-                        // Docker restarts are not stored; the series is the
-                        // cumulative sum of 'recreate' events for this container.
-                        var (eWhere, eParams) = DockerEventWhere(id);
-                        target = EventTarget(eWhere, eParams, "recreate");
-                        return true;
-                    }
                     var (dWhere, dParams) = DockerTarget(id);
                     target = TableTarget("\"docker-compose-services\"", column, dWhere, dParams);
                     return true;
                 }
-                // restarts and fsRead / fsWrite are service-only — no host fallback.
-                if (metric is "restarts" or "fsRead" or "fsWrite")
+                // fsRead / fsWrite are service-only — no host fallback.
+                if (metric is "fsRead" or "fsWrite")
                 {
                     return false;
                 }
@@ -1022,8 +973,6 @@ public sealed class Store : IDisposable
             ParamValues = values,
             GroupBy = "",
             Agg = null,
-            EventWhere = "",
-            EventType = null,
         };
     }
 
@@ -1038,31 +987,6 @@ public sealed class Store : IDisposable
             ParamValues = System.Array.Empty<string>(),
             GroupBy = groupBy,
             Agg = agg,
-            EventWhere = "",
-            EventType = null,
-        };
-    }
-
-    private static SeriesTarget EventTarget(string where, string[] kv, string eventType)
-    {
-        var names = new string[kv.Length / 2];
-        var values = new string[kv.Length / 2];
-        for (var i = 0; i < kv.Length; i += 2)
-        {
-            names[i / 2] = kv[i];
-            values[i / 2] = kv[i + 1];
-        }
-        return new SeriesTarget
-        {
-            Table = "",
-            Column = "",
-            Where = "",
-            ParamNames = names,
-            ParamValues = values,
-            GroupBy = "",
-            Agg = null,
-            EventWhere = where,
-            EventType = eventType,
         };
     }
 
@@ -1118,20 +1042,6 @@ public sealed class Store : IDisposable
             return ("host = $a AND container = $b", new[] { "$a", id[..plus], "$b", id[(plus + 1)..] });
         }
         return ("container = $a", new[] { "$a", id });
-    }
-
-    /// <summary>
-    /// The events-table identity WHERE for a docker service id (parallel to
-    /// <see cref="DockerTarget"/>). Returns interleaved (name, value) kv pairs.
-    /// </summary>
-    private static (string where, string[] kv) DockerEventWhere(string id)
-    {
-        var plus = id.IndexOf('+');
-        if (plus > 0)
-        {
-            return ("kind = 'docker' AND entity = $a AND host = $b", new[] { "$a", id[(plus + 1)..], "$b", id[..plus] });
-        }
-        return ("kind = 'docker' AND entity = $a", new[] { "$a", id });
     }
 
     private static string AggExpr(string column, string? agg) => agg is null ? column : $"{agg}({column})";

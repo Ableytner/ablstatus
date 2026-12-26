@@ -97,6 +97,63 @@
     return s;
   }
 
+  // ---------- events ----------
+  // The events panel above the charts: the newest `eventsShown` events
+  // (newest first), refreshed on the same cadence as the cards/charts.
+  // "Load next 50" fetches one row beyond the visible range, so the button
+  // only shows when there are actually more events to load; `eventsShown`
+  // survives refreshes (an expanded list stays expanded).
+  const EVENTS_PAGE = 50;
+  let eventsShown = 10;
+
+  // Local "YYYY-MM-DD HH:MM" for the time column; the relative age rides
+  // along as the tooltip.
+  function fmtEventTime(t) {
+    const d = new Date(t);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  async function loadEvents() {
+    const box = $("#events");
+    if (!box) return;
+    try {
+      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/events?limit=${eventsShown + 1}`);
+      const data = await res.json();
+      const events = data.events || [];
+      const hasMore = events.length > eventsShown;
+      const rows = events.slice(0, eventsShown);
+      const table = rows.length
+        ? `<table class="svc">
+            <thead><tr><th>Event</th><th>Time</th><th class="num">Count</th></tr></thead>
+            <tbody>${rows.map((e) => `
+              <tr>
+                <td>${esc(e.type)}</td>
+                <td class="mono" title="${esc(ago(e.occurredAt))}">${esc(fmtEventTime(e.occurredAt))}</td>
+                <td class="num mono">${e.counter}</td>
+              </tr>`).join("")}
+            </tbody>
+          </table>`
+        : '<div class="empty">no events</div>';
+      box.innerHTML = `
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Events</h2>
+            <span class="meta">newest first</span>
+          </div>
+          <div class="panel-body">
+            ${table}
+            ${hasMore ? `<div style="text-align:center;margin-top:14px"><button class="btn" id="events-more" type="button">Load next ${EVENTS_PAGE}</button></div>` : ""}
+          </div>
+        </section>`;
+      const more = document.getElementById("events-more");
+      if (more) more.addEventListener("click", () => {
+        eventsShown += EVENTS_PAGE;
+        loadEvents();
+      });
+    } catch (e) { /* ignore */ }
+  }
+
   // Build one chart panel per metric. Called once; the range picker only
   // re-fetches data into these boxes, it does not rebuild the layout.
   // Card-only metrics (e.g. a fixed retention-window aggregate) get a stat
@@ -170,7 +227,7 @@
         ? tipSpec.map((t) => ({ points: byName[t.key] || [], fmt: t.fmt }))
         : undefined;
       const metric = svc.metrics.find((m) => m.name === name);
-      window.AblCharts.areaChart(box, points, { height: 200, unit: AblCharts.metricUnit(metric), color: colorFor(i), id: "grad-" + name, tip, step: name === "restarts", yMax: metric && metric.format === "pct" ? 100 : undefined });
+      window.AblCharts.areaChart(box, points, { height: 200, unit: AblCharts.metricUnit(metric), color: colorFor(i), id: "grad-" + name, tip, yMax: metric && metric.format === "pct" ? 100 : undefined });
       const legend = document.getElementById("legend-" + name);
       if (legend && points.length) {
         // now/avg/peak over the known (non-null) values only; "now" is the
@@ -232,12 +289,14 @@
       buildChartPanels();
       addRangePicker();
       await renderCharts();
-      // Keep the page live: re-fetch the service, its charts and the banners
-      // on the same cadence the collector ticks (30s).
+      await loadEvents();
+      // Keep the page live: re-fetch the service, its charts, the events and
+      // the banners on the same cadence the collector ticks (30s).
       setInterval(async () => {
         await loadSource();
         const cur = await loadService();
         if (cur) await renderCharts();
+        await loadEvents();
       }, REFRESH_MS);
       setInterval(loadNotice, 60000);
     }

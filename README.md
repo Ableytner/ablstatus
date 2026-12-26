@@ -75,7 +75,7 @@ these environment variables taking precedence:
 | Variable | Default | Description |
 |---|---|---|
 | `ABLSTATUS_INTERVAL` | `30s` | How often the collector refreshes the snapshot. |
-| `ABLSTATUS_PRUNE_AFTER` | `7d` | Delete metric points older than this. The dashboard's rolling windows (uptime, restart counters, energy card, chart range buttons) span exactly this duration. Must be at least `24h` — the app refuses to start otherwise. |
+| `ABLSTATUS_PRUNE_AFTER` | `7d` | Delete metric points older than this. The dashboard's rolling windows (uptime, energy card, chart range buttons, event list) span exactly this duration. Must be at least `24h` — the app refuses to start otherwise. |
 | `ABLSTATUS_RESTART_GRACE` | `1h` | How long a service stays `degraded` after a detected restart/scale (k8s) or recreate (docker) event. |
 | `ABLSTATUS_PROMETHEUS_URL` | `` | Prometheus-compatible query endpoint. |
 
@@ -228,7 +228,9 @@ from the first tick, with one point per metric persisted at the current
   counter with no `deployment` label to range-query, and container restarts
   are *derived* — cAdvisor exposes no docker restart counter, only the
   `container_start_time_seconds` gauge, so the collector increments the count
-  whenever the start time changes between ticks.
+  whenever the start time changes between ticks. The displayed restart counter
+  ("Restarts (24h)" — overview column + service card) counts only events from
+  the last 24h; the service page lists all retained events above its charts.
 - **Container restart state is durable across `compose down && up`**: the
   cumulative count and last-seen start time live in the `counters` table keyed
   by container id, so a container that is stopped and recreated with the same
@@ -449,6 +451,7 @@ Public:
 | GET | `/api/v1/source` | Data-source health: `{ collector, reachable, stale, lastSuccessAt, lastAttemptAt, lastError, intervalSeconds }`. `stale` is true when the last successful collection is older than two intervals (or never succeeded) — the UI's "cached data" banner signal. |
 | GET | `/api/v1/services` | Flat list of services. |
 | GET | `/api/v1/services/{id}` | One service. Deleted services are returned with their last stored data and `status: "deleted"`; ids never seen return 404. |
+| GET | `/api/v1/services/{id}/events?limit=N` | The service's events (restarts, recreates, scales, host restarts), newest first: `{ events: [{ type, occurredAt, counter }] }`. Ids with no events return an empty list. |
 | GET | `/api/v1/series?series=NAME&since=24h&step=5m` | Historical points. `since` accepts a duration (`24h`, `7d`) or RFC3339. Series names are free-form `<service>:<metric>` (e.g. `ainz:cpu`, `gpu:util`, `cdn:replicas`, `jellyfin:ram`) or `system:<metric>` (e.g. `system:cpu`). |
 | GET | `/api/v1/notice` | The status banner from the mounted notice file, or `null`. |
 

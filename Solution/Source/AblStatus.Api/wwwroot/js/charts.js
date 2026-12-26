@@ -109,7 +109,7 @@
    * Render an area chart into a container element.
    * @param {HTMLElement} container
    * @param {Array<{t:number,v:number}>} points  t = epoch ms
-   * @param {object} opts {height, unit, color, id, step}
+   * @param {object} opts {height, unit, color, id}
    */
   function areaChart(container, points, opts) {
     opts = opts || {};
@@ -206,9 +206,6 @@
       if (run.length === 0) return;
       let seg = `M ${x(run[0].t)} ${y(run[0].v)}`;
       for (let i = 1; i < run.length; i++) {
-        // Step mode: hold the previous value flat until this point's time,
-        // then jump vertically — instead of interpolating a diagonal.
-        if (opts.step) seg += ` L ${x(run[i].t)} ${y(run[i - 1].v)}`;
         seg += ` L ${x(run[i].t)} ${y(run[i].v)}`;
       }
       d += seg + " ";

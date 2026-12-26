@@ -93,6 +93,28 @@ public class OverviewController(SnapshotReader reader, Store store, CollectorSta
     }
 
     /// <summary>
+    /// Events for one service, newest first (the detail page's event list).
+    /// Query params: limit (rows to return; the frontend fetches one extra row
+    /// to detect whether more events exist). Events are keyed by entity: k8s
+    /// workloads, hosts and the k3s cluster match on the id alone; docker ids
+    /// of the form "instance+name" also carry their host. Ids with no events
+    /// (e.g. the gpu) return an empty list.
+    /// </summary>
+    [HttpGet("services/{id}/events")]
+    public IActionResult ServiceEvents(string id, [FromQuery] int? limit)
+    {
+        Response.Headers.CacheControl = "no-store";
+        var plus = id.IndexOf('+');
+        var entity = plus > 0 ? id[(plus + 1)..] : id;
+        string? host = plus > 0 ? id[..plus] : null;
+        var take = limit is > 0 ? Math.Min(limit.Value, 1000) : 50;
+        var events = _store.ReadEvents(entity, host, take)
+            .Select(e => new { type = e.Type, occurredAt = e.OccurredAt, counter = e.Counter })
+            .ToList();
+        return Ok(new { events });
+    }
+
+    /// <summary>
     /// Historical points for one or more named series.
     /// Query params: series (required, comma-separated names), since (RFC3339 or
     /// relative "24h"/"7d", default 24h), step (bucket size "5m", default 5m).

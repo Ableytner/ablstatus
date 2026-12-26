@@ -23,6 +23,14 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
     // so concurrent readers always see a consistent snapshot.
     private volatile IReadOnlyDictionary<string, string> _syncTargets = new Dictionary<string, string>(StringComparer.Ordinal);
 
+    // Trailing window the restart counters cover (overview column + detail
+    // card), stored as a duration string parsed like the env-var config. The
+    // metric label is built from the same string, so changing the window
+    // changes the count and the label together.
+    private const string RestartWindow = "24h";
+    private static readonly TimeSpan RestartWindowDuration = AblStatusOptions.ParseDuration(RestartWindow, TimeSpan.FromHours(24));
+    private static string RestartsLabel => $"Restarts ({RestartWindow})";
+
     /// <summary>
     /// Display-level sync map (synced service id → target service id) from the
     /// last <see cref="Read"/>. Empty before the first read or when nothing is
@@ -430,16 +438,20 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
         if (latest.Health.ContainsKey(k8sHealthKey) && HealthDown(latest, k8sHealthKey))
             status = Status.Down;
 
-        // The restarts cell is the cumulative count (running SUM of the
-        // 'restart' events for this workload).
-        var restarts = latest.Events.Where(e => e.Kind == "k8s" && e.Entity == id && e.Type == "restart").Sum(e => (double)e.Counter);
+        // The restarts cell is the count within the trailing RestartWindow
+        // (SUM of the 'restart' event counters since the cutoff). Card-only:
+        // the detail page lists the events instead of charting the counter.
+        var restartCutoff = DateTime.UtcNow - RestartWindowDuration;
+        var restarts = latest.Events
+            .Where(e => e.Kind == "k8s" && e.Entity == id && e.Type == "restart" && e.OccurredAt >= restartCutoff)
+            .Sum(e => (double)e.Counter);
 
         var k8sMetrics = new List<Metric>
         {
             Metric("replicas", "Replicas", "frac", avail, null, spec),
             Metric("cpu", "CPU", "cores", cpu, "cores"),
             Metric("ram", "RAM", "bytes", ram, "B"),
-            Metric("restarts", "Restarts", "num", restarts, null),
+            Metric("restarts", RestartsLabel, "num", restarts, null, cardOnly: true),
         };
 
         // Per-service disk I/O throughput (rootfs/writable layer). Only shown
@@ -497,15 +509,20 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
         if (latest.Health.ContainsKey(dockerHealthKey) && HealthDown(latest, dockerHealthKey))
             status = Status.Down;
 
-        // The restarts cell is the cumulative recreate count (all retained
-        // events, not just the grace period).
-        var restarts = latest.Events.Where(e => e.Kind == "docker" && e.Entity == n && e.Host == inst && e.Type == "recreate").Sum(e => (double)e.Counter);
+        // The restarts cell is the recreate count within the trailing
+        // RestartWindow (SUM of the 'recreate' event counters since the
+        // cutoff). Card-only: the detail page lists the events instead of
+        // charting the counter.
+        var restartCutoff = DateTime.UtcNow - RestartWindowDuration;
+        var restarts = latest.Events
+            .Where(e => e.Kind == "docker" && e.Entity == n && e.Host == inst && e.Type == "recreate" && e.OccurredAt >= restartCutoff)
+            .Sum(e => (double)e.Counter);
 
         var dockerMetrics = new List<Metric>
         {
             Metric("cpu", "CPU", "cores", d.CpuUtilization, "cores"),
             Metric("ram", "RAM", "bytes", d.RamUtilization, "B"),
-            Metric("restarts", "Restarts", "num", restarts, null),
+            Metric("restarts", RestartsLabel, "num", restarts, null, cardOnly: true),
         };
 
         // Token suppliers (the tokens table is keyed by container name):
