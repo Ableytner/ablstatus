@@ -75,6 +75,19 @@
     return hh + ":" + mm;
   }
 
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+  /** Date label for multi-day charts: "Dec 20". */
+  function fmtDate(t) {
+    const d = new Date(t);
+    return MONTHS[d.getMonth()] + " " + d.getDate();
+  }
+
+  /** Date + clock time for tooltips on multi-day charts: "Dec 20 14:35". */
+  function fmtDateTime(t) {
+    return fmtDate(t) + " " + fmtTime(t);
+  }
+
   /** Round a number to 1/2/5×10^n — the building block of a "nice" axis. */
   function niceNum(range, round) {
     if (range <= 0 || !isFinite(range)) return 1;
@@ -129,6 +142,9 @@
 
     const t0 = points[0].t, t1 = points[points.length - 1].t;
     const span = Math.max(1, t1 - t0);
+    const multiDay = span >= 48 * 3600000;
+    const xFmt = multiDay ? fmtDate : fmtTime;
+    const tFmt = multiDay ? fmtDateTime : fmtTime;
     let vmin = Infinity, vmax = -Infinity;
     for (const p of solid) { if (p.v < vmin) vmin = p.v; if (p.v > vmax) vmax = p.v; }
     if (opts.zeroBaseline !== false) vmin = Math.min(0, vmin);
@@ -181,7 +197,7 @@
       const tt = t0 + (span / xt) * i;
       const tx = x(tt);
       const lbl = el("text", { class: "axis-label", x: tx, y: H - 8, "text-anchor": i === 0 ? "start" : (i === xt ? "end" : "middle") });
-      lbl.textContent = fmtTime(tt);
+      lbl.textContent = xFmt(tt);
       svg.appendChild(lbl);
     }
 
@@ -294,7 +310,7 @@
       // series (opts.tip = [{points, fmt}]), add a second line with their
       // values at the hovered time — e.g. the real "used / total" bytes behind
       // a disk percentage.
-      const main = fmt(p.v) + " · " + fmtTime(p.t);
+      const main = fmt(p.v) + " · " + tFmt(p.t);
       if (opts.tip && opts.tip.length) {
         const parts = [];
         for (const ts of opts.tip) {
@@ -376,6 +392,11 @@
       }
     }
     const span = Math.max(1, t1 - t0);
+    // hh:mm labels are unambiguous only within a two-day span; wider ranges
+    // show dates on the axis and date + time in the tooltip.
+    const multiDay = span >= 48 * 3600000;
+    const xFmt = multiDay ? fmtDate : fmtTime;
+    const tFmt = multiDay ? fmtDateTime : fmtTime;
     // 0-to-max is the default (see areaChart); opt out with zeroBaseline:false.
     if (opts.zeroBaseline !== false) vmin = Math.min(0, vmin);
     // A known upper bound pins the top of the axis (see areaChart).
@@ -416,7 +437,7 @@
       const tt = t0 + (span / xt) * i;
       const tx = x(tt);
       const lbl = el("text", { class: "axis-label", x: tx, y: H - 8, "text-anchor": i === 0 ? "start" : (i === xt ? "end" : "middle") });
-      lbl.textContent = fmtTime(tt);
+      lbl.textContent = xFmt(tt);
       svg.appendChild(lbl);
     }
 
@@ -523,7 +544,7 @@
         const tp = (s.tip && s.tip.length) ? valueAt(s.tip, t) : null;
         return { name: s.name, v: p ? p.v : null, tv: tp ? tp.v : null };
       }).sort((a, b) => (b.v == null ? -Infinity : b.v) - (a.v == null ? -Infinity : a.v));
-      tip.innerHTML = `<div class="tip-sub" style="margin-bottom:4px;font-size:11px">${fmtTime(t)}</div>` +
+      tip.innerHTML = `<div class="tip-sub" style="margin-bottom:4px;font-size:11px">${tFmt(t)}</div>` +
         vals.map((r) => {
           // A series missing at the hovered time (down period) shows "–".
           const shown = r.v == null ? "–" : ((r.tv != null && tipFmt) ? tipFmt(r.tv) : fmt(r.v));
