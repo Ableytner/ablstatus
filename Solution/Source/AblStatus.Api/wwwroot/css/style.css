@@ -212,6 +212,8 @@ a.brand:hover { text-decoration: none; }
 .stat.degraded .value { color: var(--degraded); }
 .stat.down .value { color: var(--down); }
 .stat.deleted .value { color: var(--deleted); }
+a.stat { color: inherit; text-decoration: none; cursor: pointer; }
+a.stat:hover { border-color: var(--accent); }
 
 /* ---------- cards / panels ---------- */
 .panel {

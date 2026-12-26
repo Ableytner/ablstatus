@@ -29,7 +29,7 @@ Solution/
     AblStatus.Api/
       Program.cs
       Configuration/   AblStatusOptions
-      Services/        CollectorService, CyclicBackgroundService, CollectorStatus, NoticeFile, PruneService, SnapshotReader
+      Services/        CollectorService, CyclicBackgroundService, CollectorStatus, InMemoryCache, NoticeFile, PruneService, SnapshotReader
       Controllers/     OverviewController, StatusController
       wwwroot/         index.html, service.html, js/, css/
       Dockerfile
@@ -407,9 +407,10 @@ nothing is persisted on failure.
 3. **Status** — a probed service is forced `down` when its last successful
    heartbeat is older than two collection intervals (default 60 s),
    overriding the metric-derived status. It also gains a rolling **uptime %**
-   (successful ticks ÷ expected ticks over the retention window) and a
-   **latency** metric. Unlabelled services keep their derived status and
-   show `-` for uptime.
+   (successful ticks ÷ expected ticks over a window that starts at the
+   service's first recorded heartbeat, clamped to the retention period — so
+   newly added services don't start at 0%) and a **latency** metric.
+   Unlabelled services keep their derived status and show `-` for uptime.
 4. **Sync** — a service carrying `syncwith` displays the referenced service's
    status, uptime % and latency instead of its own (see [The healthcheck
    keys](#the-healthcheck-keys)); the mirror is applied when the snapshot is

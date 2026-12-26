@@ -31,6 +31,7 @@ public class Program
         builder.Services.AddSingleton<CollectorStatus>();
         builder.Services.AddSingleton<ActiveServices>();
         builder.Services.AddSingleton<SyncRegistry>();
+        builder.Services.AddSingleton<InMemoryCache>();
         builder.Services.AddSingleton<SnapshotReader>();
         builder.Services.AddHttpClient("prometheus", c => c.Timeout = TimeSpan.FromSeconds(10));
         builder.Services.AddSingleton<ICollector>(sp => new PrometheusCollector(

@@ -466,8 +466,9 @@ public sealed class Store : IDisposable
     /// <summary>
     /// Distinct ticks with a successful heartbeat per identity within [since, now]
     /// (key "entity:kind:host" → tick count). The Reader divides by the expected
-    /// tick count for the rolling (retention-window) uptime. Identities with no
-    /// rows are absent.
+    /// tick count over the window from the identity's first recorded heartbeat
+    /// (see <see cref="ReadFirstHeartbeat"/>), clamped to the retention window.
+    /// Identities with no rows are absent.
     /// </summary>
     public Dictionary<string, int> ReadUptime(DateTime since)
     {
@@ -485,6 +486,28 @@ public sealed class Store : IDisposable
             result[key] = reader.GetInt32(3);
         }
         return result;
+    }
+
+    /// <summary>
+    /// First recorded heartbeat timestamp for the given identity (null when it
+    /// has no rows). The Reader caches this per identity as the start of its
+    /// uptime window; rows pruned by retention no longer exist, so the result
+    /// can only be the oldest surviving row.
+    /// </summary>
+    public DateTime? ReadFirstHeartbeat(string entity, string kind, string host)
+    {
+        using var db = Connect();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT MIN(fetched_at) FROM health WHERE entity = $e AND kind = $k AND host = $h;";
+        cmd.Parameters.AddWithValue("$e", entity);
+        cmd.Parameters.AddWithValue("$k", kind);
+        cmd.Parameters.AddWithValue("$h", host);
+        using var reader = cmd.ExecuteReader();
+        if (reader.Read() && !reader.IsDBNull(0))
+        {
+            return ParseTs(reader, 0);
+        }
+        return null;
     }
 
     /// <summary>Composite health identity key: "entity:kind:host".</summary>

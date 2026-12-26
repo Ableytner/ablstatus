@@ -4,6 +4,7 @@
 
   const API = "/api/v1";
   const REFRESH_MS = 30000;
+  const TOKENS_SERVICE = "llama-server";
 
   const STATUS_LABEL = {
     up: "Operational",
@@ -132,6 +133,7 @@
       cls: "",
       sub: m.unit || m.format || "",
       raw: true,
+      href: m.name === "tokens" ? "/service/" + esc(TOKENS_SERVICE) : null,
     }));
     const cards = [
       { label: "Operational", value: ov.up, cls: "up", sub: "services up" },
@@ -141,12 +143,16 @@
       ...sysCards,
       { label: "Services", value: ov.totalServices, cls: "", sub: ov.unknown ? ov.unknown + " unknown" : "monitored", raw: true },
     ];
-    document.getElementById("stats").innerHTML = cards.map((c) => `
-      <div class="stat ${c.cls}">
+    document.getElementById("stats").innerHTML = cards.map((c) => {
+      const tag = c.href ? "a" : "div";
+      const attrs = c.href ? ` href="${c.href}"` : "";
+      return `
+      <${tag} class="stat ${c.cls}"${attrs}>
         <div class="label">${esc(c.label)}</div>
         <div class="value">${c.raw ? c.value : esc(c.value)}</div>
         <div class="delta">${esc(c.sub)}</div>
-      </div>`).join("");
+      </${tag}>`;
+    }).join("");
   }
 
   // ---------- groups ----------

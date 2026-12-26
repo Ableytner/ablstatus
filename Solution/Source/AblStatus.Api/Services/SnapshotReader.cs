@@ -15,7 +15,7 @@ namespace AblStatus.Api.Services;
 /// no longer reports (e.g. deleted services) are filtered out via
 /// <see cref="ActiveServices"/> — their stored history is kept.
 /// </summary>
-public sealed class SnapshotReader(Store store, AblStatusOptions options, ActiveServices activeServices, SyncRegistry syncRegistry)
+public sealed class SnapshotReader(Store store, AblStatusOptions options, ActiveServices activeServices, SyncRegistry syncRegistry, InMemoryCache cache)
 {
     // Display-level sync map (synced service id → target service id), rebuilt
     // by each Read(). The series endpoint reads it to redirect a synced
@@ -77,18 +77,15 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
         var services = new List<Service>();
         var hostActuals = new List<Metric>();
 
-        // ---- health probes: rolling uptime over the full retention window ----
-        // "Probed" = has a heartbeat row in the retention window. Uptime =
-        // fraction of expected ticks with a success row. Non-probed services
+        // ---- health probes: rolling uptime per identity ----
+        // "Probed" = has a heartbeat row in the retention window. The uptime
+        // window runs from the identity's first recorded heartbeat (cached in
+        // InMemoryCache), clamped to the retention window; Uptime = fraction
+        // of expected ticks with a success row over it. Non-probed services
         // keep their derived status and show "-" for uptime. Down detection
         // (a stale heartbeat) lives in the per-service builders.
         var since = now - options.PruneAfterDuration;
-        var uptimeMap = store.ReadUptime(since);
-        var expectedTicks = Math.Max(1, (int)Math.Floor((now - since).TotalSeconds / options.IntervalDuration.TotalSeconds));
-        double? UptimeFor(string key) =>
-            uptimeMap.TryGetValue(key, out var upTicks)
-                ? Math.Clamp(upTicks / (double)expectedTicks * 100.0, 0, 100)
-                : null;
+        var uptimeFor = BuildUptimeResolver(store.ReadUptime(since), since, now);
 
         // ---- hosts ----
         foreach (var (id, h) in latest.Hosts)
@@ -165,7 +162,7 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
         // ---- kubernetes ----
         foreach (var k in latest.K8sServices.Values)
         {
-            services.Add(BuildK8sService(k, latest, recentEvents, UptimeFor));
+            services.Add(BuildK8sService(k, latest, recentEvents, uptimeFor));
         }
 
         // ---- gpu (one service; values aggregated across all gpu rows) ----
@@ -239,7 +236,7 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
         // ---- docker containers ----
         foreach (var d in latest.DockerServices.Values)
         {
-            services.Add(BuildDockerService(d, latest, recentEvents, UptimeFor));
+            services.Add(BuildDockerService(d, latest, recentEvents, uptimeFor));
         }
 
         // ---- healthcheck sync: mirror the referenced service's health ----
@@ -376,12 +373,7 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
 
         var now = DateTime.UtcNow;
         var since = now - options.PruneAfterDuration;
-        var uptimeMap = store.ReadUptime(since);
-        var expectedTicks = Math.Max(1, (int)Math.Floor((now - since).TotalSeconds / options.IntervalDuration.TotalSeconds));
-        double? UptimeFor(string key) =>
-            uptimeMap.TryGetValue(key, out var upTicks)
-                ? Math.Clamp(upTicks / (double)expectedTicks * 100.0, 0, 100)
-                : null;
+        var uptimeFor = BuildUptimeResolver(store.ReadUptime(since), since, now);
 
         // docker: bare name, or "instance+name" when the name ran on more than
         // one host (the docker group's id scheme).
@@ -391,7 +383,7 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
             : latest.DockerServices.Values.Where(d => d.Container == id).OrderByDescending(d => d.FetchedAt).FirstOrDefault();
         if (docker is not null)
         {
-            var svc = BuildDockerService(docker, latest, [], UptimeFor);
+            var svc = BuildDockerService(docker, latest, [], uptimeFor);
             svc.Status = Status.Deleted;
             return svc;
         }
@@ -400,7 +392,7 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
         var k8s = latest.K8sServices.Values.FirstOrDefault(k => k.Workload == id);
         if (k8s is not null)
         {
-            var svc = BuildK8sService(k8s, latest, [], UptimeFor);
+            var svc = BuildK8sService(k8s, latest, [], uptimeFor);
             svc.Status = Status.Deleted;
             return svc;
         }
@@ -409,7 +401,7 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
     }
 
     /// <summary>Shapes one k8s workload row into the frontend service.</summary>
-    private Service BuildK8sService(K8sServiceRow k, LatestData latest, List<EventRow> recentEvents, Func<string, double?> uptimeFor)
+    private Service BuildK8sService(K8sServiceRow k, LatestData latest, List<EventRow> recentEvents, Func<string, string, string, double?> uptimeFor)
     {
         var id = k.Workload;
         var ns = k.Namespace;
@@ -480,14 +472,14 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
             Group = "kubernetes",
             Description = ns,
             Status = status,
-            Uptime = latest.Health.ContainsKey(k8sHealthKey) ? uptimeFor(k8sHealthKey) : null,
+            Uptime = latest.Health.ContainsKey(k8sHealthKey) ? uptimeFor(id, "k8s", "") : null,
             Updated = k.FetchedAt,
             Metrics = k8sMetrics,
         };
     }
 
     /// <summary>Shapes one docker container row into the frontend service.</summary>
-    private Service BuildDockerService(DockerServiceRow d, LatestData latest, List<EventRow> recentEvents, Func<string, double?> uptimeFor)
+    private Service BuildDockerService(DockerServiceRow d, LatestData latest, List<EventRow> recentEvents, Func<string, string, string, double?> uptimeFor)
     {
         // The frontend id: bare name when unique, else "instance+name".
         var inst = d.Host;
@@ -559,9 +551,32 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
             Group = "containers",
             Description = description,
             Status = status,
-            Uptime = latest.Health.ContainsKey(dockerHealthKey) ? uptimeFor(dockerHealthKey) : null,
+            Uptime = latest.Health.ContainsKey(dockerHealthKey) ? uptimeFor(n, "docker", inst) : null,
             Updated = d.FetchedAt,
             Metrics = dockerMetrics,
+        };
+    }
+
+    /// <summary>
+    /// Builds the per-identity uptime resolver: Uptime = successful ticks over
+    /// the window from the identity's first recorded heartbeat, clamped to the
+    /// retention window. The first-entry timestamp is immutable per identity,
+    /// so it is cached in <see cref="InMemoryCache"/> and fetched from the
+    /// store on a cache miss only. Identities with no heartbeat row in the
+    /// window return null (not probed).
+    /// </summary>
+    private Func<string, string, string, double?> BuildUptimeResolver(
+        Dictionary<string, int> uptimeMap, DateTime since, DateTime now)
+    {
+        return (entity, kind, host) =>
+        {
+            var key = Store.HealthKey(entity, kind, host);
+            if (!uptimeMap.TryGetValue(key, out var upTicks)) return null;
+            var first = cache.UptimeWindows.GetOrAdd(key,
+                () => store.ReadFirstHeartbeat(entity, kind, host) ?? since);
+            var start = first > since ? first : since;
+            var expected = Math.Max(1, (int)Math.Floor((now - start).TotalSeconds / options.IntervalDuration.TotalSeconds));
+            return Math.Clamp(upTicks / (double)expected * 100.0, 0, 100);
         };
     }
 
