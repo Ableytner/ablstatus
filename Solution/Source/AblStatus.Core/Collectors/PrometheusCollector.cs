@@ -30,8 +30,12 @@ public sealed class PrometheusCollector(
     private readonly ActiveServices _activeServices = activeServices;
     private readonly SyncRegistry _syncs = syncRegistry;
     private readonly ILogger<PrometheusCollector> _logger = logger;
-    // Dedicated probe client: a hard 1 s timeout so a hung endpoint can't stall the tick.
-    private readonly HttpClient _probeHttp = new() { Timeout = TimeSpan.FromSeconds(1) };
+    // Health-endpoint probe timeout: a slow endpoint gets up to this long to
+    // answer before the tick counts the probe as failed (no heartbeat written).
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
+
+    // Dedicated probe client: uses ProbeTimeout so a hung endpoint can't stall the tick.
+    private readonly HttpClient _probeHttp = new() { Timeout = ProbeTimeout };
 
     public string Name => "prometheus";
 
@@ -520,7 +524,7 @@ public sealed class PrometheusCollector(
         }
 
         // ---- health probes (success heartbeats only) ----
-        // Probe each labelled container/pod (1 s timeout) and persist a heartbeat
+        // Probe each labelled container/pod (ProbeTimeout) and persist a heartbeat
         // row per success. "Success" is whatever the target's expectedstatus allows
         // (default 2xx). The Reader decides "down" from a stale/absent heartbeat —
         // nothing is written on failure.
@@ -651,7 +655,7 @@ public sealed class PrometheusCollector(
             {
                 try
                 {
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                    using var cts = new CancellationTokenSource(ProbeTimeout);
                     var sw = Stopwatch.StartNew();
                     using var resp = await _probeHttp.GetAsync(p.Url, cts.Token);
                     sw.Stop();

@@ -379,7 +379,7 @@ endpoint and set `expectedstatus` to the code that proves the service is
 answering — CouchDB's `401` means "up", while a connection error or a 5xx from
 the proxy still means "down".
 
-The endpoint must answer with an **expected status within 1 s** (the probe
+The endpoint must answer with an **expected status within 5 s** (the probe
 timeout) — `2xx` by default, or whatever `expectedstatus` allows. Any other
 status, connection error or timeout silently writes no heartbeat for that tick —
 nothing is persisted on failure.
@@ -402,7 +402,7 @@ nothing is persisted on failure.
      resolved via `kube_pod_info`), so the workload is up as soon as any
      replica answers. Bare pods without a workload owner are not probed (and
      not synced); a `syncwith` annotation mirrors the owning workload's status.
-2. **Probing** — plain `GET` with a hard 1 s timeout; an expected status = up.
+2. **Probing** — plain `GET` with a hard 5 s timeout; an expected status = up.
    Only successes become heartbeat rows (with the measured latency).
 3. **Status** — a probed service is forced `down` when its last successful
    heartbeat is older than two collection intervals (default 60 s),

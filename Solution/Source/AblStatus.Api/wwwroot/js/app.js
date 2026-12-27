@@ -137,7 +137,8 @@
       cls: "",
       sub: m.unit || m.format || "",
       raw: true,
-      href: m.name === "tokens" ? "/service/" + esc(TOKENS_SERVICE) : null,
+      href: m.name === "tokens" ? "/service/" + esc(TOKENS_SERVICE)
+          : m.name === "gpuUtil" ? "/service/gpu" : null,
     }));
     const cards = [
       { label: "Operational", value: ov.up, cls: "up", sub: "services up" },
