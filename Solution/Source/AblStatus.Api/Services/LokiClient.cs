@@ -75,13 +75,14 @@ public sealed class LokiClient(HttpClient http)
     /// returned entries; the caller fetches limit+1 to detect more pages.
     /// </summary>
     public async Task<List<LokiLogLine>> QueryLogsAsync(
-        string selector, DateTime end, int limit, CancellationToken ct)
+        string selector, DateTime end, int limit, string? search, bool regex, bool ci, CancellationToken ct)
     {
         // Backwards from `end`, bounded by the most recent MaxQueryWindow;
         // cursors older than that window have no queryable data.
         var earliest = DateTime.UtcNow - MaxQueryWindow;
         if (end <= earliest) return new List<LokiLogLine>();
-        var url = $"loki/api/v1/query_range?query={Uri.EscapeDataString("{" + selector + "}")}" +
+        var logql = "{" + selector + "}" + SearchFilter(search, regex, ci);
+        var url = $"loki/api/v1/query_range?query={Uri.EscapeDataString(logql)}" +
                   $"&start={ToNs(earliest)}&end={ToNs(end)}&limit={limit}&direction=backward";
         using var res = await GetAsync(url, ct);
         var lines = new List<LokiLogLine>();
@@ -111,16 +112,64 @@ public sealed class LokiClient(HttpClient http)
     }
 
     /// <summary>Builds the WebSocket URL for the live tail of a selector.</summary>
-    public Uri TailUri(string selector)
+    public Uri TailUri(string selector, string? search, bool regex, bool ci)
     {
         var baseUri = _http.BaseAddress ?? throw new InvalidOperationException("LokiClient has no BaseAddress");
         var builder = new UriBuilder(baseUri)
         {
             Scheme = baseUri.Scheme == "https" ? "wss" : "ws",
             Path = "/loki/api/v1/tail",
-            Query = "query=" + Uri.EscapeDataString("{" + selector + "}"),
+            Query = "query=" + Uri.EscapeDataString("{" + selector + "}" + SearchFilter(search, regex, ci)),
         };
         return builder.Uri;
+    }
+
+    // Loki line filter for the search term. The default is `|= "term"` (a
+    // literal, case-sensitive substring); regex mode switches to `|~`. Loki
+    // has no case-insensitive substring operator, so case-insensitive searches
+    // go through the `(?i)` regex flag — the term is then RE2-escaped to stay
+    // literal unless regex mode is on. The term is always LogQL-string-escaped
+    // so quotes and backslashes can't break out of it; an empty/blank term
+    // filters nothing.
+    private static string SearchFilter(string? search, bool regex, bool ci)
+    {
+        if (string.IsNullOrWhiteSpace(search)) return "";
+        if (ci)
+        {
+            var pattern = "(?i)" + (regex ? search : RegexEscape(search));
+            return " |~ \"" + EscapeLogqlString(pattern) + "\"";
+        }
+        return (regex ? " |~ \"" : " |= \"") + EscapeLogqlString(search) + "\"";
+    }
+
+    // Escapes RE2 metacharacters so a term matches literally as a regex.
+    private static string RegexEscape(string s)
+    {
+        var sb = new System.Text.StringBuilder(s.Length + 8);
+        foreach (var c in s)
+        {
+            if (@"\^$.|?*+()[]{}".Contains(c)) sb.Append('\\');
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    private static string EscapeLogqlString(string s)
+    {
+        var sb = new System.Text.StringBuilder(s.Length + 8);
+        foreach (var c in s)
+        {
+            switch (c)
+            {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default: sb.Append(c); break;
+            }
+        }
+        return sb.ToString();
     }
 
     /// <summary>Reads a Loki JSON number that may arrive as a string, number, or empty ("no data").</summary>
@@ -136,7 +185,7 @@ public sealed class LokiClient(HttpClient http)
         if (!res.IsSuccessStatusCode)
         {
             var body = await res.Content.ReadAsStringAsync(ct);
-            throw new HttpRequestException($"Loki responded {(int)res.StatusCode}: {body}");
+            throw new HttpRequestException($"Loki responded {(int)res.StatusCode}: {body}", null, res.StatusCode);
         }
         return res;
     }

@@ -29,12 +29,14 @@ public partial class LogsController(SnapshotReader reader, LokiClient loki, AblS
 
     /// <summary>
     /// Recent log lines for one service, newest first. Query params: limit
-    /// (default 50, the frontend fetches one extra to detect more pages) and
+    /// (default 50, the frontend fetches one extra to detect more pages),
     /// before (the pagination cursor: a millisecond timestamp as returned in
-    /// `ts`, or an RFC3339 value; older lines are returned below it).
+    /// `ts`, or an RFC3339 value; older lines are returned below it), q (the
+    /// search term) and the search modes regex (`|~` instead of `|=`, RE2)
+    /// and ci (case-insensitive via `(?i)`).
     /// </summary>
     [HttpGet("services/{id}/logs")]
-    public async Task<IActionResult> Logs(string id, [FromQuery] int? limit, [FromQuery] string? before, CancellationToken ct)
+    public async Task<IActionResult> Logs(string id, [FromQuery] int? limit, [FromQuery] string? before, [FromQuery] string? q, [FromQuery] bool regex, [FromQuery] bool ci, CancellationToken ct)
     {
         if (_options.LokiUrl.Length == 0) return LokiNotConfigured();
         var selector = SelectorFor(id, out var error);
@@ -61,7 +63,7 @@ public partial class LogsController(SnapshotReader reader, LokiClient loki, AblS
 
         try
         {
-            var lines = await _loki.QueryLogsAsync(selector, end, take + 1, ct);
+            var lines = await _loki.QueryLogsAsync(selector, end, take + 1, q, regex, ci, ct);
             var hasMore = lines.Count > take;
             if (hasMore) lines = lines.Take(take).ToList();
             return Ok(new
@@ -73,6 +75,8 @@ public partial class LogsController(SnapshotReader reader, LokiClient loki, AblS
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
             _logger.LogWarning(ex, "Loki query failed for {Id}", id);
+            if (ex is HttpRequestException hx && hx.StatusCode == System.Net.HttpStatusCode.BadRequest)
+                return BadRequest(new { error = "loki rejected the query" });
             return StatusCode(502, new { error = "loki unreachable" });
         }
     }
@@ -124,7 +128,7 @@ public partial class LogsController(SnapshotReader reader, LokiClient loki, AblS
     /// exponential backoff while the browser keeps the connection open.
     /// </summary>
     [HttpGet("services/{id}/logs/tail")]
-    public async Task Tail(string id, CancellationToken ct)
+    public async Task Tail(string id, [FromQuery] string? q, [FromQuery] bool regex, [FromQuery] bool ci, CancellationToken ct)
     {
         if (_options.LokiUrl.Length == 0)
         {
@@ -150,7 +154,7 @@ public partial class LogsController(SnapshotReader reader, LokiClient loki, AblS
             using var ws = new ClientWebSocket();
             try
             {
-                await ws.ConnectAsync(_loki.TailUri(selector), ct);
+                await ws.ConnectAsync(_loki.TailUri(selector, q, regex, ci), ct);
                 backoffSeconds = 1;
                 await Response.WriteAsync(": connected\n\n", ct);
                 await Response.Body.FlushAsync(ct);

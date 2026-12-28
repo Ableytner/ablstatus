@@ -177,6 +177,11 @@
   let logObserver = null;  // IntersectionObserver watching the sentinel
   let logTail = null;      // EventSource
   let logStatCache = null; // rendered total/rate card values, kept across refreshes
+  let logQuery = "";       // active search term
+  let logRegex = false;    // regex mode: Loki `|~` (RE2) instead of `|=`
+  let logCi = false;       // case-insensitive mode: Loki `(?i)` regex flag
+  let logGeneration = 0;   // bumped on each search; stale in-flight pages are dropped
+  let logSearchTimer = null; // debounce: auto-search runs 1s after typing stops
 
   const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
   function stripAnsi(s) { return s.replace(ANSI_RE, ""); }
@@ -197,13 +202,76 @@
         </div>
       </section>
       <section class="panel">
-        <div class="panel-head">
+        <div class="panel-head logs-head">
           <h2>Logs</h2>
+          <form id="log-search" class="log-search">
+            <input id="log-search-input" type="search" placeholder="Search logs" aria-label="Search logs" autocomplete="off">
+            <span class="log-search-tools">
+              <button id="log-search-rx" class="icon-btn toggle" type="button" title="Regular expression (RE2)" aria-label="Regular expression search" aria-pressed="false">.*</button>
+              <button id="log-search-ci" class="icon-btn toggle" type="button" title="Case-insensitive" aria-label="Case-insensitive search" aria-pressed="false">Aa</button>
+              <button id="log-search-go" class="icon-btn" type="button" title="Search (same as Enter)" aria-label="Search">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
+              </button>
+              <button id="log-search-info" class="icon-btn" type="button" title="Search help" aria-label="Search help" aria-expanded="false">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16"/><line x1="12" y1="7.5" x2="12" y2="7.5"/></svg>
+              </button>
+              <div id="log-search-pop" class="log-search-pop" hidden>
+                <p>By default, lines <b>containing the term</b> are shown — a literal, case-sensitive substring match.</p>
+                <p><b>.*</b> searches with a regular expression (RE2).</p>
+                <p><b>Aa</b> ignores case.</p>
+                <p>In regex mode, <code>. * + ? ( ) [ ] { } | \\ ^ $</code> are special — prefix one with <code>\\</code> to match it literally.</p>
+              </div>
+            </span>
+          </form>
         </div>
         <div class="panel-body">
           <div id="log-list" class="log-list"></div>
         </div>
       </section>`;
+    const searchInput = $("#log-search-input");
+    $("#log-search").addEventListener("submit", (e) => {
+      e.preventDefault();
+      clearTimeout(logSearchTimer);
+      applyLogSearch();
+    });
+    $("#log-search-go").addEventListener("click", () => {
+      clearTimeout(logSearchTimer);
+      applyLogSearch();
+    });
+    // Auto-search: runs once typing has been idle for 1s (a no-op when the
+    // term is unchanged, so Enter/the button stay the immediate path).
+    searchInput.addEventListener("input", () => {
+      clearTimeout(logSearchTimer);
+      logSearchTimer = setTimeout(applyLogSearch, 1000);
+    });
+    // Mode toggles re-run the search immediately.
+    const rxBtn = $("#log-search-rx");
+    const ciBtn = $("#log-search-ci");
+    rxBtn.addEventListener("click", () => {
+      logRegex = !logRegex;
+      rxBtn.setAttribute("aria-pressed", String(logRegex));
+      clearTimeout(logSearchTimer);
+      applyLogSearch(true);
+    });
+    ciBtn.addEventListener("click", () => {
+      logCi = !logCi;
+      ciBtn.setAttribute("aria-pressed", String(logCi));
+      clearTimeout(logSearchTimer);
+      applyLogSearch(true);
+    });
+    const infoBtn = $("#log-search-info");
+    const infoPop = $("#log-search-pop");
+    infoBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      infoPop.hidden = !infoPop.hidden;
+      infoBtn.setAttribute("aria-expanded", String(!infoPop.hidden));
+    });
+    document.addEventListener("click", (e) => {
+      if (!infoPop.hidden && !infoPop.contains(e.target)) {
+        infoPop.hidden = true;
+        infoBtn.setAttribute("aria-expanded", "false");
+      }
+    });
   }
 
   function logLineHtml(l) {
@@ -259,9 +327,18 @@
   async function loadLogLines() {
     const list = $("#log-list");
     if (!list) return;
+    const gen = logGeneration;
     try {
-      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/logs?limit=${LOG_PAGE}`);
-      if (!res.ok) throw new Error();
+      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/logs?limit=${LOG_PAGE}${logQuery ? "&" + logSearchQuery() : ""}`);
+      if (gen !== logGeneration) return; // superseded by a newer search
+      if (!res.ok) {
+        // 400: Loki rejected the search (e.g. an invalid regex); anything
+        // else: no usable answer from Loki.
+        list.innerHTML = res.status === 400
+          ? '<div class="empty compact">invalid search</div>'
+          : '<div class="empty compact">logs unavailable</div>';
+        return;
+      }
       const data = await res.json();
       const lines = data.lines || []; // newest first
       logHasMore = !!data.hasMore;
@@ -276,6 +353,7 @@
       logMaxTs = lines.length ? lines[0].ts : 0;
       list.scrollTop = list.scrollHeight; // open at the newest line
     } catch (e) {
+      if (gen !== logGeneration) return;
       list.innerHTML = '<div class="empty compact">logs unavailable</div>';
     }
   }
@@ -283,10 +361,12 @@
   async function loadOlderLogs() {
     if (!logBefore || logLoading || !logHasMore) return;
     logLoading = true;
+    const gen = logGeneration;
     try {
-      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/logs?limit=${LOG_PAGE}&before=${logBefore}`);
+      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/logs?limit=${LOG_PAGE}&before=${logBefore}${logQuery ? "&" + logSearchQuery() : ""}`);
       if (!res.ok) throw new Error();
       const data = await res.json();
+      if (gen !== logGeneration) return; // superseded by a newer search
       let lines = data.lines || [];
       // The cursor timestamp is inclusive on the Loki side: drop the lines
       // at/above it so the page boundary doesn't repeat.
@@ -298,9 +378,43 @@
     finally { logLoading = false; }
   }
 
+  // Search params shared by the logs and tail endpoints: the term plus the
+  // active modes (regex, case-insensitive).
+  function logSearchQuery() {
+    const p = new URLSearchParams({ q: logQuery });
+    if (logRegex) p.set("regex", "true");
+    if (logCi) p.set("ci", "true");
+    return p.toString();
+  }
+
+  // Re-runs the log list and tail against the current search term and modes.
+  // Loki does the filtering; the chart and the total/rate cards stay
+  // service-level and ignore the search. Pages already in flight when the
+  // search changes are dropped via the generation counter. `force` re-runs
+  // even with an unchanged term (mode toggles); an empty term with no active
+  // search is still a no-op.
+  function applyLogSearch(force) {
+    const q = ($("#log-search-input")?.value || "").trim();
+    if (!force && q === logQuery) return;
+    if (force && q === "" && logQuery === "") return;
+    logQuery = q;
+    logGeneration++;
+    logObserver?.disconnect();
+    logObserver = null;
+    logSentinel = null;
+    logBefore = null;
+    logHasMore = false;
+    logMaxTs = 0;
+    logTail?.close();
+    logTail = null;
+    const list = $("#log-list");
+    if (list) list.innerHTML = '<div class="empty compact">searching…</div>';
+    loadLogLines().finally(startLogTail);
+  }
+
   function startLogTail() {
-    if (logTail) return;
-    logTail = new EventSource(`${API}/services/${encodeURIComponent(id)}/logs/tail`);
+    logTail?.close();
+    logTail = new EventSource(`${API}/services/${encodeURIComponent(id)}/logs/tail${logQuery ? "?" + logSearchQuery() : ""}`);
     // EventSource reconnects on its own; the backend retries the Loki
     // WebSocket too, so no connection indicator is shown.
     logTail.onmessage = (ev) => {

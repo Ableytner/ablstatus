@@ -317,6 +317,48 @@ table.svc tr:hover td { background: var(--surface-2); }
 .bar > i { display: block; height: 100%; background: var(--up); border-radius: 3px; }
 
 /* ---------- logs (Loki) ---------- */
+/* Logs panel head: title left, search bar centered — the mode toggles and
+   action icons sit inside the bar's right end. */
+.logs-head { display: grid; grid-template-columns: 1fr minmax(0, 720px) 1fr; gap: 12px; }
+.logs-head h2 { justify-self: start; }
+.log-search {
+  width: 100%; display: flex; align-items: center; padding: 3px;
+  border-radius: var(--radius-sm); border: 1px solid var(--border-strong);
+  background: var(--surface);
+}
+.log-search:focus-within { border-color: var(--accent); }
+.log-search input {
+  flex: 1; min-width: 0; padding: 5px 9px; font-size: 12.5px; font-family: var(--font);
+  border: none; background: transparent; color: var(--text);
+}
+.log-search input:focus { outline: none; }
+.log-search-tools { position: relative; display: flex; align-items: center; gap: 2px; }
+.icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; padding: 0; cursor: pointer;
+  border-radius: var(--radius-sm); border: 1px solid var(--border-strong);
+  background: var(--surface); color: var(--text-2);
+  transition: background .12s, border-color .12s;
+}
+.icon-btn:hover { background: var(--surface-2); color: var(--text); }
+.icon-btn.toggle {
+  width: auto; min-width: 30px; padding: 0 7px;
+  font-family: var(--mono); font-size: 12px; font-weight: 600;
+}
+.icon-btn.toggle[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.log-search-pop {
+  position: absolute; top: calc(100% + 8px); right: 0; z-index: 5;
+  width: 320px; padding: 10px 12px;
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .18);
+  font-size: 12.5px; line-height: 1.5; color: var(--text-2);
+}
+.log-search-pop p { margin: 0 0 6px; }
+.log-search-pop p:last-child { margin-bottom: 0; }
+.log-search-pop code {
+  font-family: var(--mono); font-size: 11.5px;
+  background: var(--surface-2); border-radius: 4px; padding: 1px 4px;
+}
 .log-list {
   max-height: 680px; overflow-y: auto;
   overscroll-behavior: contain; /* wheel at the edges stays inside the list */

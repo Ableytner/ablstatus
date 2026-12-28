@@ -294,6 +294,15 @@ Lines are colour-coded by Loki's `detected_level` and tagged with their
 container. The total line count and current rate appear as **Total log
 lines** / **Logs rate** cards in the top stats row.
 
+The search box in the Logs panel filters the log list and the live tail —
+the filtering happens in Loki, not in the browser. By default the term is a
+literal, case-sensitive substring (`|= "term"`); the `.*` toggle switches to
+a regular expression (RE2, `|~`) and `Aa` to case-insensitive matching
+(`(?i)`). The search runs automatically 1s after typing stops, or
+immediately via Enter / the search button; the ⓘ button lists the supported
+options. The frequency chart and the total/rate cards stay service-level and
+are not affected by the search.
+
 All Loki traffic is proxied through the API; logs are never stored in SQLite.
 The stream selector per service type:
 
@@ -479,9 +488,9 @@ Public:
 | GET | `/api/v1/services` | Flat list of services. |
 | GET | `/api/v1/services/{id}` | One service. Deleted services are returned with their last stored data and `status: "deleted"`; ids never seen return 404. |
 | GET | `/api/v1/services/{id}/events?limit=N` | The service's events (restarts, recreates, scales, host restarts), newest first: `{ events: [{ type, occurredAt, counter }] }`. Ids with no events return an empty list. |
-| GET | `/api/v1/services/{id}/logs?limit=N&before=TS` | Recent Loki log lines, newest first: `{ lines: [{ ts, line, container, level }], hasMore }`. `before` (a `ts` value or RFC3339) pages backwards. Proxied to Loki; 503 when `ABLSTATUS_LOKI_URL` is unset. |
+| GET | `/api/v1/services/{id}/logs?limit=N&before=TS&q=TERM&regex=bool&ci=bool` | Recent Loki log lines, newest first: `{ lines: [{ ts, line, container, level }], hasMore }`. `before` (a `ts` value or RFC3339) pages backwards; `q` is the search term — substring by default, `regex=true` switches Loki to a regular expression (`|~`, RE2), `ci=true` to case-insensitive matching (`(?i)`). Proxied to Loki; 503 when `ABLSTATUS_LOKI_URL` is unset. |
 | GET | `/api/v1/services/{id}/logs/stats?since=24h&step=5m` | Log frequency for the detail-page chart: `{ points: [{ t, v }], total }` via `count_over_time`. |
-| GET | `/api/v1/services/{id}/logs/tail` | Live tail as Server-Sent Events, relaying Loki's `/loki/api/v1/tail` WebSocket frames with automatic reconnect. |
+| GET | `/api/v1/services/{id}/logs/tail?q=TERM&regex=bool&ci=bool` | Live tail as Server-Sent Events, relaying Loki's `/loki/api/v1/tail` WebSocket frames with automatic reconnect. Applies the same search params as the logs endpoint. |
 | GET | `/api/v1/series?series=NAME&since=24h&step=5m` | Historical points. `since` accepts a duration (`24h`, `7d`) or RFC3339. Series names are free-form `<service>:<metric>` (e.g. `ainz:cpu`, `gpu:util`, `cdn:replicas`, `jellyfin:ram`) or `system:<metric>` (e.g. `system:cpu`). |
 | GET | `/api/v1/notice` | The status banner from the mounted notice file, or `null`. |
 
