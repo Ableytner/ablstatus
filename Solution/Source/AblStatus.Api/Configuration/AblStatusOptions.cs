@@ -14,6 +14,9 @@ public sealed class AblStatusOptions
     /// <summary>Prometheus-compatible API base URL.</summary>
     public string PrometheusUrl { get; set; } = "";
 
+    /// <summary>Loki API base URL; empty disables the logs features.</summary>
+    public string LokiUrl { get; set; } = "";
+
     /// <summary>Collection interval, e.g. "30s".</summary>
     public string Interval { get; set; } = "30s";
 
@@ -49,6 +52,7 @@ public sealed class AblStatusOptions
         config.GetSection(SectionName).Bind(o);
 
         o.PrometheusUrl = Env("ABLSTATUS_PROMETHEUS_URL") ?? o.PrometheusUrl;
+        o.LokiUrl = Env("ABLSTATUS_LOKI_URL") ?? o.LokiUrl;
         o.Interval = Env("ABLSTATUS_INTERVAL") ?? o.Interval;
         o.PruneAfter = Env("ABLSTATUS_PRUNE_AFTER") ?? o.PruneAfter;
         o.RestartGrace = Env("ABLSTATUS_RESTART_GRACE") ?? o.RestartGrace;

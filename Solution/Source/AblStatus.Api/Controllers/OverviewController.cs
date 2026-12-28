@@ -65,6 +65,7 @@ public class OverviewController(SnapshotReader reader, Store store, CollectorSta
         {
             retention = _options.PruneAfter,
             retentionDays = _options.PruneAfterDuration.TotalDays,
+            loki = !string.IsNullOrEmpty(_options.LokiUrl),
         });
     }
 
@@ -202,7 +203,7 @@ public class OverviewController(SnapshotReader reader, Store store, CollectorSta
     }
 
     /// <summary>Parses RFC3339 timestamps or relative durations like "24h".</summary>
-    private static DateTime? ParseSince(string? s, out string? error)
+    internal static DateTime? ParseSince(string? s, out string? error)
     {
         error = null;
         if (string.IsNullOrEmpty(s))

@@ -34,6 +34,16 @@ public class Program
         builder.Services.AddSingleton<InMemoryCache>();
         builder.Services.AddSingleton<SnapshotReader>();
         builder.Services.AddHttpClient("prometheus", c => c.Timeout = TimeSpan.FromSeconds(10));
+        builder.Services.AddHttpClient("loki", c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(10);
+            if (!string.IsNullOrEmpty(options.LokiUrl))
+            {
+                c.BaseAddress = new Uri(options.LokiUrl.TrimEnd('/') + "/");
+            }
+        });
+        builder.Services.AddSingleton(sp => new LokiClient(
+            sp.GetRequiredService<IHttpClientFactory>().CreateClient("loki")));
         builder.Services.AddSingleton<ICollector>(sp => new PrometheusCollector(
             sp.GetRequiredService<IHttpClientFactory>().CreateClient("prometheus"),
             options.PrometheusUrl,

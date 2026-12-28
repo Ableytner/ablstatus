@@ -29,8 +29,8 @@ Solution/
     AblStatus.Api/
       Program.cs
       Configuration/   AblStatusOptions
-      Services/        CollectorService, CyclicBackgroundService, CollectorStatus, InMemoryCache, NoticeFile, PruneService, SnapshotReader
-      Controllers/     OverviewController, StatusController
+      Services/        CollectorService, CyclicBackgroundService, CollectorStatus, InMemoryCache, LokiClient, NoticeFile, PruneService, SnapshotReader
+      Controllers/     OverviewController, LogsController, StatusController
       wwwroot/         index.html, service.html, js/, css/
       Dockerfile
       appsettings.json
@@ -78,6 +78,7 @@ these environment variables taking precedence:
 | `ABLSTATUS_PRUNE_AFTER` | `7d` | Delete metric points older than this. The dashboard's rolling windows (uptime, energy card, chart range buttons, event list) span exactly this duration. Must be at least `24h` — the app refuses to start otherwise. |
 | `ABLSTATUS_RESTART_GRACE` | `1h` | How long a service stays `degraded` after a detected restart/scale (k8s) or recreate (docker) event. |
 | `ABLSTATUS_PROMETHEUS_URL` | `` | Prometheus-compatible query endpoint. |
+| `ABLSTATUS_LOKI_URL` | `` | Loki endpoint for the service page's log frequency chart, log list, and live tail. Empty disables the logs features. |
 
 The SQLite database path is hard-coded to `/data/ablstatus.db` (the container's
 data volume). The status banner file is hard-coded to `/data/notice.json`.
@@ -280,6 +281,31 @@ visible rather than silently showing old green.
 > `GET /snapshot`) is also a valid alternative to the Prometheus path; it would
 > plug in as another `ICollector` implementation.
 
+### Loki logs
+
+With `ABLSTATUS_LOKI_URL` set, the service detail page gains a logs section
+below the charts: a frequency chart (following the range picker) and a log
+stream — the last 50 lines, newest at the bottom, opened at the newest line.
+Scrolling to the top of the loaded range loads the next older page
+(infinite scroll, limited only by Loki's query window); loaded lines
+accumulate client-side. A live tail (Loki's `/loki/api/v1/tail` WebSocket,
+relayed to the browser as SSE with automatic reconnect) appends new lines.
+Lines are colour-coded by Loki's `detected_level` and tagged with their
+container. The total line count and current rate appear as **Total log
+lines** / **Logs rate** cards in the top stats row.
+
+All Loki traffic is proxied through the API; logs are never stored in SQLite.
+The stream selector per service type:
+
+| Service | Selector |
+|---|---|
+| docker container | `{container_name="NAME", source=~".+-docker"}` (plus `instance="HOST"` for host-disambiguated `host+name` ids) |
+| kubernetes workload | `{job="loki.source.kubernetes.pods", pod=~"NAME-<hash>-<suffix>\|NAME-<ordinal>"}` — all containers of the workload's pods, sidecars included |
+| host | `{job="loki.source.journal.journal", instance="HOST"}` |
+
+The `gpu` and `k3s` aggregates have no logs. Loki's max query range (30d on the
+reference instance) bounds how far back "Load older" can page.
+
 ---
 
 ## Healthchecks (labels / annotations)
@@ -453,6 +479,9 @@ Public:
 | GET | `/api/v1/services` | Flat list of services. |
 | GET | `/api/v1/services/{id}` | One service. Deleted services are returned with their last stored data and `status: "deleted"`; ids never seen return 404. |
 | GET | `/api/v1/services/{id}/events?limit=N` | The service's events (restarts, recreates, scales, host restarts), newest first: `{ events: [{ type, occurredAt, counter }] }`. Ids with no events return an empty list. |
+| GET | `/api/v1/services/{id}/logs?limit=N&before=TS` | Recent Loki log lines, newest first: `{ lines: [{ ts, line, container, level }], hasMore }`. `before` (a `ts` value or RFC3339) pages backwards. Proxied to Loki; 503 when `ABLSTATUS_LOKI_URL` is unset. |
+| GET | `/api/v1/services/{id}/logs/stats?since=24h&step=5m` | Log frequency for the detail-page chart: `{ points: [{ t, v }], total }` via `count_over_time`. |
+| GET | `/api/v1/services/{id}/logs/tail` | Live tail as Server-Sent Events, relaying Loki's `/loki/api/v1/tail` WebSocket frames with automatic reconnect. |
 | GET | `/api/v1/series?series=NAME&since=24h&step=5m` | Historical points. `since` accepts a duration (`24h`, `7d`) or RFC3339. Series names are free-form `<service>:<metric>` (e.g. `ainz:cpu`, `gpu:util`, `cdn:replicas`, `jellyfin:ram`) or `system:<metric>` (e.g. `system:cpu`). |
 | GET | `/api/v1/notice` | The status banner from the mounted notice file, or `null`. |
 

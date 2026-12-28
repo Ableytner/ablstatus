@@ -91,8 +91,16 @@
     if (s.group !== "gpu" && s.group !== "k3s") {
       cards.push({ label: "Uptime", value: s.uptime != null ? s.uptime.toFixed(2) + "<small>%</small>" : "–", raw: true, sub: rollingLabel() });
     }
+    // Log totals ride in the top card row; loadLogStats fills the values (the
+    // cache keeps them across the periodic service refreshes).
+    if (logsEnabled()) {
+      cards.push(
+        { label: "Total log lines", value: logStatCache ? logStatCache.total : "–", raw: true, id: "stat-log-total", sub: `last ${range}` },
+        { label: "Logs rate", value: logStatCache ? logStatCache.rate : "–", raw: true, id: "stat-log-rate", sub: "latest 5m bucket" },
+      );
+    }
     $("#stats").innerHTML = cards.map((c) =>
-      `<div class="stat ${c.cls || ""}"${c.title ? ` title="${c.title}"` : ""}><div class="label">${esc(c.label)}</div><div class="value">${c.raw ? c.value : esc(c.value)}</div>${c.sub ? `<div class="delta">${esc(c.sub)}</div>` : ""}</div>`
+      `<div class="stat ${c.cls || ""}"${c.id ? ` id="${c.id}"` : ""}${c.title ? ` title="${c.title}"` : ""}><div class="label">${esc(c.label)}</div><div class="value">${c.raw ? c.value : esc(c.value)}</div>${c.sub ? `<div class="delta">${esc(c.sub)}</div>` : ""}</div>`
     ).join("");
     return s;
   }
@@ -148,6 +156,200 @@
         loadEvents();
       });
     } catch (e) { /* ignore */ }
+  }
+
+  // ---------- logs (Loki) ----------
+  // Bottom-of-page Loki panel: a frequency chart and a live log stream
+  // (newest at the bottom, opened at the newest line). The total-lines and
+  // rate cards live in the top stats row instead. Rendered only when Loki is
+  // configured and the service type has logs (docker containers, k8s
+  // workloads, hosts). Loaded lines accumulate client-side — the only limit
+  // on Loki traffic is user-driven paging: a sentinel at the top of the
+  // loaded range loads the next older page when it scrolls into view, and
+  // loading stops once a page yields nothing new. The tail streams live
+  // lines over SSE.
+  const LOG_PAGE = 50;
+  let logBefore = null;    // cursor: ts (ms) of the oldest rendered line
+  let logMaxTs = 0;        // newest rendered ts (ms); the tail only adds newer
+  let logHasMore = false;
+  let logLoading = false;  // in-flight guard for scroll-triggered pages
+  let logSentinel = null;  // top-of-range marker observed for infinite scroll
+  let logObserver = null;  // IntersectionObserver watching the sentinel
+  let logTail = null;      // EventSource
+  let logStatCache = null; // rendered total/rate card values, kept across refreshes
+
+  const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+  function stripAnsi(s) { return s.replace(ANSI_RE, ""); }
+
+  function logsEnabled() {
+    return !!(CONFIG && CONFIG.loki && svc && ["containers", "kubernetes", "hosts"].includes(svc.group));
+  }
+
+  function buildLogsPanel() {
+    $("#logs").innerHTML = `
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Log frequency</h2>
+          <span class="meta range-meta">last ${range}</span>
+        </div>
+        <div class="panel-body">
+          <div id="log-chart" style="height:160px"></div>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Logs</h2>
+        </div>
+        <div class="panel-body">
+          <div id="log-list" class="log-list"></div>
+        </div>
+      </section>`;
+  }
+
+  function logLineHtml(l) {
+    const d = new Date(l.ts);
+    const p = (n) => String(n).padStart(2, "0");
+    const time = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+    const full = fmtEventTime(l.ts) + ":" + p(d.getSeconds());
+    return `<div class="log-line lvl-${esc(l.level)}" data-ts="${l.ts}">` +
+      `<span class="log-time" title="${esc(full)}">${time}</span>` +
+      (l.container ? `<span class="log-tag" title="${esc(l.container)}">${esc(l.container)}</span>` : "") +
+      `<span class="log-msg">${esc(stripAnsi(l.line))}</span></div>`;
+  }
+
+  // Appends a page of lines (oldest first). Loaded lines are never dropped;
+  // paging is what limits Loki traffic. Older lines are inserted below the
+  // sentinel (which stays at the top of the loaded range) and keep the
+  // viewport anchored to the same content; live-tail growth follows the
+  // bottom when the view is already scrolled there.
+  function appendLogLines(lines, prepend) {
+    const list = $("#log-list");
+    if (!list || !lines.length) return;
+    list.querySelector(".empty")?.remove();
+    const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+    const prevHeight = list.scrollHeight;
+    const html = lines.map(logLineHtml).join("");
+    if (prepend) {
+      const firstLine = logSentinel ? logSentinel.nextElementSibling : list.firstElementChild;
+      if (firstLine) firstLine.insertAdjacentHTML("beforebegin", html);
+      else list.insertAdjacentHTML("afterbegin", html);
+      list.scrollTop += list.scrollHeight - prevHeight;
+    } else {
+      list.insertAdjacentHTML("beforeend", html);
+      if (nearBottom) list.scrollTop = list.scrollHeight;
+    }
+    const oldest = logSentinel ? logSentinel.nextElementSibling : list.firstElementChild;
+    logBefore = oldest ? Number(oldest.dataset.ts) : null;
+  }
+
+  // Watches the sentinel (rooted at the scrollable list): when it scrolls
+  // into view — within a 100px runway above the loaded range — the next
+  // older page loads. No-op without IntersectionObserver support.
+  function observeLogSentinel() {
+    const list = $("#log-list");
+    logSentinel = document.getElementById("log-sentinel");
+    if (!logSentinel || logObserver || !window.IntersectionObserver) return;
+    logObserver = new IntersectionObserver(
+      (entries) => { if (entries.some((e) => e.isIntersecting)) loadOlderLogs(); },
+      { root: list, rootMargin: "100px" },
+    );
+    logObserver.observe(logSentinel);
+  }
+
+  async function loadLogLines() {
+    const list = $("#log-list");
+    if (!list) return;
+    try {
+      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/logs?limit=${LOG_PAGE}`);
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      const lines = data.lines || []; // newest first
+      logHasMore = !!data.hasMore;
+      list.innerHTML = lines.length
+        ? lines.slice().reverse().map(logLineHtml).join("") // oldest at the top
+        : '<div class="empty compact">no logs</div>';
+      if (lines.length) {
+        list.insertAdjacentHTML("afterbegin", '<div id="log-sentinel" aria-hidden="true"></div>');
+        observeLogSentinel();
+      }
+      logBefore = lines.length ? lines[lines.length - 1].ts : null;
+      logMaxTs = lines.length ? lines[0].ts : 0;
+      list.scrollTop = list.scrollHeight; // open at the newest line
+    } catch (e) {
+      list.innerHTML = '<div class="empty compact">logs unavailable</div>';
+    }
+  }
+
+  async function loadOlderLogs() {
+    if (!logBefore || logLoading || !logHasMore) return;
+    logLoading = true;
+    try {
+      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/logs?limit=${LOG_PAGE}&before=${logBefore}`);
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      let lines = data.lines || [];
+      // The cursor timestamp is inclusive on the Loki side: drop the lines
+      // at/above it so the page boundary doesn't repeat.
+      lines = lines.filter((l) => l.ts < logBefore);
+      // Nothing new below the cursor: every log is loaded, stop triggering.
+      logHasMore = lines.length ? !!data.hasMore : false;
+      appendLogLines(lines.slice().reverse(), true);
+    } catch (e) { /* keep the current list */ }
+    finally { logLoading = false; }
+  }
+
+  function startLogTail() {
+    if (logTail) return;
+    logTail = new EventSource(`${API}/services/${encodeURIComponent(id)}/logs/tail`);
+    // EventSource reconnects on its own; the backend retries the Loki
+    // WebSocket too, so no connection indicator is shown.
+    logTail.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        const lines = [];
+        for (const s of data.streams || []) {
+          const container = s.stream?.container_name || "";
+          const level = s.stream?.detected_level || "unknown";
+          for (const [ts, line] of s.values || []) {
+            lines.push({ ts: Number(ts) / 1e6, line, container, level });
+          }
+        }
+        // The tail replays a lookback window on connect: keep only lines
+        // newer than what is already rendered, oldest first.
+        const fresh = lines.filter((l) => l.ts > logMaxTs).sort((a, b) => a.ts - b.ts);
+        if (!fresh.length) return;
+        logMaxTs = fresh[fresh.length - 1].ts;
+        appendLogLines(fresh, false);
+      } catch (e) { /* ignore malformed frame */ }
+    };
+  }
+
+  async function loadLogStats() {
+    const box = $("#log-chart");
+    if (!box) return;
+    try {
+      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/logs/stats?since=${range}&step=5m`);
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      const points = (data.points || []).map((p) => ({ t: p.t, v: p.v }));
+      const total = data.total || 0;
+      // Current rate: the latest 5m bucket averaged per minute.
+      const last = points.length ? points[points.length - 1].v : 0;
+      const rate = last / 5;
+      const totalText = Math.round(total).toLocaleString("en-US");
+      const rateText = `${rate >= 100 ? Math.round(rate).toLocaleString("en-US") : rate.toFixed(1)}<small>/min</small>`;
+      logStatCache = { total: totalText, rate: rateText };
+      const totalCard = document.getElementById("stat-log-total");
+      if (totalCard) {
+        totalCard.querySelector(".value").innerHTML = totalText;
+        totalCard.querySelector(".delta").textContent = `last ${range}`;
+      }
+      const rateCard = document.getElementById("stat-log-rate");
+      if (rateCard) rateCard.querySelector(".value").innerHTML = rateText;
+      window.AblCharts.areaChart(box, points, { height: 160, unit: "lines", color: "#06b6d4", id: "grad-logs" });
+    } catch (e) {
+      box.innerHTML = '<div class="empty compact">logs unavailable</div>';
+    }
   }
 
   // Build one chart panel per metric. Called once; the range picker only
@@ -249,7 +451,10 @@
 
   async function renderCharts() {
     const metrics = visibleMetrics();
-    await Promise.all(metrics.map((m, i) => loadChart(m.name, i)));
+    await Promise.all([
+      ...metrics.map((m, i) => loadChart(m.name, i)),
+      loadLogStats(),
+    ]);
     // Reflect the active range in every panel header.
     document.querySelectorAll(".range-meta").forEach((el) => { el.textContent = "last " + range; });
   }
@@ -286,6 +491,11 @@
       addRangePicker();
       await renderCharts();
       await loadEvents();
+      if (logsEnabled()) {
+        buildLogsPanel();
+        await Promise.all([loadLogLines(), loadLogStats()]);
+        startLogTail();
+      }
       // Keep the page live: re-fetch the service, its charts, the events and
       // the banners on the same cadence the collector ticks (30s).
       setInterval(async () => {

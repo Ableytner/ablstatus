@@ -316,6 +316,27 @@ table.svc tr:hover td { background: var(--surface-2); }
 }
 .bar > i { display: block; height: 100%; background: var(--up); border-radius: 3px; }
 
+/* ---------- logs (Loki) ---------- */
+.log-list {
+  max-height: 680px; overflow-y: auto;
+  overscroll-behavior: contain; /* wheel at the edges stays inside the list */
+  font-family: var(--mono); font-size: 12px; line-height: 1.45;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.log-line {
+  display: flex; gap: 10px; align-items: baseline;
+  padding: 3px 10px; border-bottom: 1px solid var(--border);
+}
+.log-line:last-child { border-bottom: none; }
+.log-time { color: var(--text-3); flex: 0 0 auto; }
+.log-tag {
+  flex: 0 0 auto; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-2); background: var(--unknown-soft); border-radius: 4px; padding: 0 6px; font-size: 11px;
+}
+.log-msg { color: var(--text); white-space: pre-wrap; word-break: break-word; }
+.log-line.lvl-error .log-msg { color: var(--down); }
+.log-line.lvl-warn .log-msg { color: var(--degraded); }
+
 /* ---------- footer ---------- */
 footer.foot {
   margin-top: 28px; padding-top: 18px; border-top: 1px solid var(--border);
