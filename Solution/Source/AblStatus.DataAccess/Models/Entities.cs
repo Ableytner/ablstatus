@@ -138,7 +138,7 @@ public sealed class HealthLatest
 /// <summary>
 /// One event (append-only; PK = entity + kind + host + occurred_at + type).
 /// counter: restart/recreate = delta count; scale = new targeted count
-/// (k8s spec / k3s node count); host-restart = 1.
+/// (k8s spec / k3s node count); host-restart/down/recovered = 1.
 /// </summary>
 public class EventRow
 {
@@ -149,7 +149,7 @@ public class EventRow
     /// <summary>Host name for docker events; null otherwise.</summary>
     public string? Host { get; set; }
     public DateTime OccurredAt { get; set; }
-    /// <summary>'restart' | 'recreate' | 'scale' | 'host-restart'.</summary>
+    /// <summary>'restart' | 'recreate' | 'scale' | 'host-restart' | 'down' | 'recovered'.</summary>
     public string Type { get; set; } = "";
     public int Counter { get; set; }
 }

@@ -1,6 +1,7 @@
 using System.Globalization;
+using Microsoft.Extensions.Configuration;
 
-namespace AblStatus.Api.Configuration;
+namespace AblStatus.Core.Configuration;
 
 /// <summary>
 /// Runtime configuration for the status service. Bound from the "AblStatus"

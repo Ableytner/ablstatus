@@ -1,6 +1,6 @@
-using AblStatus.Api.Configuration;
 using AblStatus.Api.Services;
 using AblStatus.Core.Collectors;
+using AblStatus.Core.Configuration;
 using AblStatus.Core.Models;
 using AblStatus.DataAccess;
 using Microsoft.AspNetCore.Mvc;

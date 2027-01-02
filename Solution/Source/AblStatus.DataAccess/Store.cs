@@ -416,6 +416,29 @@ public sealed class Store : IDisposable
     }
 
     /// <summary>
+    /// Returns the occurrence time of the most recent event of the given type
+    /// for an identity (null when there is none). The collector uses this to
+    /// dedupe 'down' events (one per downtime) and to emit 'recovered' only
+    /// after a recorded 'down'.
+    /// </summary>
+    public DateTime? ReadLastEventTime(string entity, string kind, string host, string type)
+    {
+        using var db = Connect();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT occurred_at FROM events WHERE entity = $e AND kind = $k AND host = $h AND type = $t ORDER BY occurred_at DESC LIMIT 1;";
+        cmd.Parameters.AddWithValue("$e", entity);
+        cmd.Parameters.AddWithValue("$k", kind);
+        cmd.Parameters.AddWithValue("$h", host);
+        cmd.Parameters.AddWithValue("$t", type);
+        using var reader = cmd.ExecuteReader();
+        if (reader.Read() && !reader.IsDBNull(0))
+        {
+            return ParseTs(reader, 0);
+        }
+        return null;
+    }
+
+    /// <summary>
     /// GPU energy (kWh) integrated over [since, now]. Each stored tick is the
     /// average power draw over its frame, so the integral is a zero-order-hold
     /// (rectangular) sum: watts × frame length, where a frame runs from the tick

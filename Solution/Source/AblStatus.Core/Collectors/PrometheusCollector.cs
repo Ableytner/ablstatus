@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using AblStatus.Core.Configuration;
 using AblStatus.DataAccess;
 using AblStatus.DataAccess.Models;
 using Microsoft.Extensions.Logging;
@@ -13,19 +14,19 @@ namespace AblStatus.Core.Collectors;
 /// <see cref="TickData"/> per fetch (bucketed wide rows + events) to the
 /// <see cref="Store"/>. It knows nothing about display shaping (labels, formats,
 /// units, status, grouping) — that is the Reader's job. Events (restarts,
-/// recreates, scales, host restarts) are computed here by comparing the current
-/// fetch against the previous stored state.
+/// recreates, scales, host restarts, health down/recovered) are computed here by
+/// comparing the current fetch against the previous stored state.
 /// </summary>
 public sealed class PrometheusCollector(
     HttpClient http,
-    string baseUrl,
+    AblStatusOptions options,
     Store store,
     ActiveServices activeServices,
     SyncRegistry syncRegistry,
     ILogger<PrometheusCollector> logger) : ICollector
 {
     private readonly HttpClient _http = http;
-    private readonly string _baseUrl = baseUrl.TrimEnd('/');
+    private readonly AblStatusOptions _options = options;
     private readonly Store _store = store;
     private readonly ActiveServices _activeServices = activeServices;
     private readonly SyncRegistry _syncs = syncRegistry;
@@ -527,7 +528,8 @@ public sealed class PrometheusCollector(
         // Probe each labelled container/pod (ProbeTimeout) and persist a heartbeat
         // row per success. "Success" is whatever the target's expectedstatus allows
         // (default 2xx). The Reader decides "down" from a stale/absent heartbeat —
-        // nothing is written on failure.
+        // nothing is written on failure, but the collector records 'down' and
+        // 'recovered' events from the probe results (below).
         var probes = new List<ProbeTarget>();
         // syncwith relationships (health identity → referenced service name),
         // published in-memory after the tick — never persisted.
@@ -672,6 +674,36 @@ public sealed class PrometheusCollector(
             }).ToList();
             var results = await Task.WhenAll(probeTasks);
             data.Health.AddRange(results.Where(r => r is not null).Select(r => r!));
+
+            // Health events per identity: a workload is "up" when any of its
+            // probes answered (k8s probes run per pod). 'down' fires when every
+            // probe failed and the last heartbeat is stale enough that the
+            // Reader would mark the service Down (no success within the last
+            // two fetches) — and only once per downtime (no 'down' event since
+            // that heartbeat). 'recovered' fires when a probe succeeds after a
+            // recorded 'down'.
+            var staleCutoff = now - 2 * _options.IntervalDuration;
+            foreach (var group in probes
+                .Select((p, i) => (Probe: p, Ok: results[i] is not null))
+                .GroupBy(x => Store.HealthKey(x.Probe.Entity, x.Probe.Kind, x.Probe.Host)))
+            {
+                var target = group.First().Probe;
+                var key = Store.HealthKey(target.Entity, target.Kind, target.Host);
+                prev.Health.TryGetValue(key, out var prevHeart);
+                var lastDown = _store.ReadLastEventTime(target.Entity, target.Kind, target.Host, "down");
+
+                if (group.All(x => !x.Ok))
+                {
+                    if (prevHeart is { } ph && ph.FetchedAt < staleCutoff && (lastDown is null || lastDown <= ph.FetchedAt))
+                    {
+                        data.Events.Add(new EventRow { Kind = target.Kind, Entity = target.Entity, Host = target.Host, OccurredAt = now, Type = "down", Counter = 1 });
+                    }
+                }
+                else if (prevHeart is { } ph && lastDown is { } ld && ld > ph.FetchedAt)
+                {
+                    data.Events.Add(new EventRow { Kind = target.Kind, Entity = target.Entity, Host = target.Host, OccurredAt = now, Type = "recovered", Counter = 1 });
+                }
+            }
         }
 
         // System aggregates are not persisted: the reader derives them from the
@@ -694,7 +726,7 @@ public sealed class PrometheusCollector(
     // ------------------------------------------------------------------
 
     private const string DiskFlt =
-        "fstype!~\"tmpfs|overlay|squashfs\", mountpoint!~\"^/var/lib/kubelet/.*\", mountpoint!=\"/boot/efi\", mountpoint!=\"/tank\"";
+        "fstype!~\"tmpfs|overlay|squashfs\", mountpoint!~\"^/var/lib/kubelet/.*\", mountpoint!=\"/boot/efi\", mountpoint!=\"/tank\", mountpoint!=\"/archive\", mountpoint!~\"^/mnt/docker/docker-data/volumes/.*\", mountpoint!~\"^/var/lib/sysboxfs/.*\"";
 
     private static string HostDisplayName(string host) =>
         host.StartsWith("ableytner-", StringComparison.Ordinal) ? host["ableytner-".Length..] : host;
@@ -850,7 +882,7 @@ public sealed class PrometheusCollector(
 
     private async Task<List<Sample>> QueryAsync(string promql, CancellationToken ct)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/api/v1/query");
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{_options.PrometheusUrl.TrimEnd('/')}/api/v1/query");
         req.Content = new StringContent($"query={Uri.EscapeDataString(promql)}", Encoding.UTF8, "application/x-www-form-urlencoded");
         using var resp = await _http.SendAsync(req, ct);
         if (!resp.IsSuccessStatusCode)

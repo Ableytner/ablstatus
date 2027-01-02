@@ -333,6 +333,13 @@ table.svc tr:hover td { background: var(--surface-2); }
 }
 .log-search input:focus { outline: none; }
 .log-search-tools { position: relative; display: flex; align-items: center; gap: 2px; }
+.log-pick { justify-self: stretch; min-width: 110px; }
+.log-pick select {
+  width: 100%; padding: 5px 9px; font-size: 12.5px; font-family: var(--font);
+  border-radius: var(--radius-sm); border: 1px solid var(--border-strong);
+  background: var(--surface); color: var(--text); cursor: pointer;
+}
+.log-pick select:focus { outline: none; border-color: var(--accent); }
 .icon-btn {
   display: inline-flex; align-items: center; justify-content: center;
   width: 30px; height: 30px; padding: 0; cursor: pointer;
@@ -371,10 +378,6 @@ table.svc tr:hover td { background: var(--surface-2); }
 }
 .log-line:last-child { border-bottom: none; }
 .log-time { color: var(--text-3); flex: 0 0 auto; }
-.log-tag {
-  flex: 0 0 auto; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: var(--text-2); background: var(--unknown-soft); border-radius: 4px; padding: 0 6px; font-size: 11px;
-}
 .log-msg { color: var(--text); white-space: pre-wrap; word-break: break-word; }
 .log-line.lvl-error .log-msg { color: var(--down); }
 .log-line.lvl-warn .log-msg { color: var(--degraded); }

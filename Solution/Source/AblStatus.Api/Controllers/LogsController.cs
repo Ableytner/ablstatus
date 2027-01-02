@@ -1,8 +1,8 @@
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.RegularExpressions;
-using AblStatus.Api.Configuration;
 using AblStatus.Api.Services;
+using AblStatus.Core.Configuration;
 using Microsoft.AspNetCore.Mvc;
 
 namespace AblStatus.Api.Controllers;
@@ -32,15 +32,18 @@ public partial class LogsController(SnapshotReader reader, LokiClient loki, AblS
     /// (default 50, the frontend fetches one extra to detect more pages),
     /// before (the pagination cursor: a millisecond timestamp as returned in
     /// `ts`, or an RFC3339 value; older lines are returned below it), q (the
-    /// search term) and the search modes regex (`|~` instead of `|=`, RE2)
-    /// and ci (case-insensitive via `(?i)`).
+    /// search term), the search modes regex (`|~` instead of `|=`, RE2) and
+    /// ci (case-insensitive via `(?i)`), and container (one container of the
+    /// service; the detail page pages each container separately).
     /// </summary>
     [HttpGet("services/{id}/logs")]
-    public async Task<IActionResult> Logs(string id, [FromQuery] int? limit, [FromQuery] string? before, [FromQuery] string? q, [FromQuery] bool regex, [FromQuery] bool ci, CancellationToken ct)
+    public async Task<IActionResult> Logs(string id, [FromQuery] int? limit, [FromQuery] string? before, [FromQuery] string? q, [FromQuery] bool regex, [FromQuery] bool ci, [FromQuery] string? container, CancellationToken ct)
     {
         if (_options.LokiUrl.Length == 0) return LokiNotConfigured();
         var selector = SelectorFor(id, out var error);
         if (selector is null) return error!;
+        selector = WithContainer(selector, container, out var containerError);
+        if (selector is null) return containerError!;
 
         var take = limit is > 0 ? Math.Min(limit.Value, 200) : 50;
         DateTime end = DateTime.UtcNow;
@@ -200,6 +203,29 @@ public partial class LogsController(SnapshotReader reader, LokiClient loki, AblS
         }
     }
 
+    /// <summary>
+    /// The containers whose logs the service matches: the distinct
+    /// container_name values across the service's Loki streams.
+    /// </summary>
+    [HttpGet("services/{id}/logs/containers")]
+    public async Task<IActionResult> LogContainers(string id, CancellationToken ct)
+    {
+        if (_options.LokiUrl.Length == 0) return LokiNotConfigured();
+        var selector = SelectorFor(id, out var error);
+        if (selector is null) return error!;
+
+        try
+        {
+            var containers = await _loki.QueryContainerNamesAsync(selector, ct);
+            return Ok(new { containers });
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            _logger.LogWarning(ex, "Loki container lookup failed for {Id}", id);
+            return StatusCode(502, new { error = "loki unreachable" });
+        }
+    }
+
     // ---- helpers ----
 
     /// <summary>Builds the Loki stream selector for a service id, or null with
@@ -244,6 +270,21 @@ public partial class LogsController(SnapshotReader reader, LokiClient loki, AblS
 
         error = BadRequest(new { error = "invalid service id for logs" });
         return null;
+    }
+
+    /// <summary>Narrows a selector to one container (`container_name=&lt;name&gt;`
+    /// appended), or returns it unchanged when no container is given. Null with
+    /// an error result for names the selector syntax can't carry.</summary>
+    private string? WithContainer(string? selector, string? container, out IActionResult? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(container)) return selector;
+        if (!SafeName().IsMatch(container))
+        {
+            error = BadRequest(new { error = "invalid container name" });
+            return null;
+        }
+        return selector + ", container_name=\"" + container + "\"";
     }
 
     private IActionResult LokiNotConfigured() =>

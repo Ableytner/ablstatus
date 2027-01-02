@@ -11,9 +11,9 @@ project.
 
 | Project | Responsibility |
 |---|---|
-| `AblStatus.Core` | Domain models (`Service`, `Group`, `Overview`, `Snapshot`, `Notice`, `Series`, `MetricPoint`), the **`ICollector`** interface, and the `PrometheusCollector`. |
+| `AblStatus.Core` | Domain models (`Service`, `Group`, `Overview`, `Snapshot`, `Notice`, `Series`, `MetricPoint`), the **`ICollector`** interface, the `PrometheusCollector`, and the runtime configuration (`AblStatusOptions`). |
 | `AblStatus.DataAccess` | SQLite persistence: `0001-initial.sql` migration (DbUp), the `Store` (metric time-series with pruning). |
-| `AblStatus.Api` | The ASP.NET app: configuration, the background `CollectorService`, the read-only API controllers, the file-backed notice banner, and the embedded frontend in `wwwroot/`. |
+| `AblStatus.Api` | The ASP.NET app: the background `CollectorService`, the read-only API controllers, the file-backed notice banner, and the embedded frontend in `wwwroot/`. |
 
 ```
 Solution/
@@ -22,13 +22,13 @@ Solution/
     AblStatus.Core/
       Models/          Status, Metric, Service, Notice
       Collectors/      ICollector, PrometheusCollector, ActiveServices
+      Configuration/   AblStatusOptions
     AblStatus.DataAccess/
       Migrations/      0001-initial.sql
       DbMigrationHandler.cs
       Store.cs
     AblStatus.Api/
       Program.cs
-      Configuration/   AblStatusOptions
       Services/        CollectorService, CyclicBackgroundService, CollectorStatus, InMemoryCache, LokiClient, NoticeFile, PruneService, SnapshotReader
       Controllers/     OverviewController, LogsController, StatusController
       wwwroot/         index.html, service.html, js/, css/
@@ -285,14 +285,24 @@ visible rather than silently showing old green.
 
 With `ABLSTATUS_LOKI_URL` set, the service detail page gains a logs section
 below the charts: a frequency chart (following the range picker) and a log
-stream — the last 50 lines, newest at the bottom, opened at the newest line.
-Scrolling to the top of the loaded range loads the next older page
-(infinite scroll, limited only by Loki's query window); loaded lines
-accumulate client-side. A live tail (Loki's `/loki/api/v1/tail` WebSocket,
-relayed to the browser as SSE with automatic reconnect) appends new lines.
-Lines are colour-coded by Loki's `detected_level` and tagged with their
-container. The total line count and current rate appear as **Total log
-lines** / **Logs rate** cards in the top stats row.
+stream — the last 50 lines per container, newest at the bottom, opened at
+the newest line. Scrolling to the top of the loaded range loads the next
+older page (infinite scroll, limited only by Loki's query window); loaded
+lines accumulate client-side. A live tail (Loki's `/loki/api/v1/tail`
+WebSocket, relayed to the browser as SSE with automatic reconnect) appends
+new lines.
+Lines are colour-coded by Loki's `detected_level`. The total line count and
+current rate appear as **Total log lines** / **Logs rate** cards in the top
+stats row.
+
+The selector right of the search box restricts the log list and the live tail
+to one container of the service (Loki's `container_name` label — the
+workload's containers for kubernetes, the container's own name for docker,
+whatever the journal streams carry for hosts); **all** (the default) shows
+every matching stream. The filtering happens in the browser over the loaded
+lines — switching containers never re-queries Loki, and older pages still
+load on scroll. The frequency chart and the total/rate cards stay
+service-level and ignore the selector.
 
 The search box in the Logs panel filters the log list and the live tail —
 the filtering happens in Loki, not in the browser. By default the term is a
@@ -488,8 +498,9 @@ Public:
 | GET | `/api/v1/services` | Flat list of services. |
 | GET | `/api/v1/services/{id}` | One service. Deleted services are returned with their last stored data and `status: "deleted"`; ids never seen return 404. |
 | GET | `/api/v1/services/{id}/events?limit=N` | The service's events (restarts, recreates, scales, host restarts), newest first: `{ events: [{ type, occurredAt, counter }] }`. Ids with no events return an empty list. |
-| GET | `/api/v1/services/{id}/logs?limit=N&before=TS&q=TERM&regex=bool&ci=bool` | Recent Loki log lines, newest first: `{ lines: [{ ts, line, container, level }], hasMore }`. `before` (a `ts` value or RFC3339) pages backwards; `q` is the search term — substring by default, `regex=true` switches Loki to a regular expression (`|~`, RE2), `ci=true` to case-insensitive matching (`(?i)`). Proxied to Loki; 503 when `ABLSTATUS_LOKI_URL` is unset. |
+| GET | `/api/v1/services/{id}/logs?limit=N&before=TS&q=TERM&regex=bool&ci=bool&container=NAME` | Recent Loki log lines, newest first: `{ lines: [{ ts, line, container, level }], hasMore }`. `before` (a `ts` value or RFC3339) pages backwards; `q` is the search term — substring by default, `regex=true` switches Loki to a regular expression (`|~`, RE2), `ci=true` to case-insensitive matching (`(?i)`); `container` restricts the lines to one container of the service (the detail page pages each container separately). Proxied to Loki; 503 when `ABLSTATUS_LOKI_URL` is unset. |
 | GET | `/api/v1/services/{id}/logs/stats?since=24h&step=5m` | Log frequency for the detail-page chart: `{ points: [{ t, v }], total }` via `count_over_time`. |
+| GET | `/api/v1/services/{id}/logs/containers` | The service's containers: `{ containers: [...] }` — the distinct `container_name` values across the service's Loki streams. |
 | GET | `/api/v1/services/{id}/logs/tail?q=TERM&regex=bool&ci=bool` | Live tail as Server-Sent Events, relaying Loki's `/loki/api/v1/tail` WebSocket frames with automatic reconnect. Applies the same search params as the logs endpoint. |
 | GET | `/api/v1/series?series=NAME&since=24h&step=5m` | Historical points. `since` accepts a duration (`24h`, `7d`) or RFC3339. Series names are free-form `<service>:<metric>` (e.g. `ainz:cpu`, `gpu:util`, `cdn:replicas`, `jellyfin:ram`) or `system:<metric>` (e.g. `system:cpu`). |
 | GET | `/api/v1/notice` | The status banner from the mounted notice file, or `null`. |

@@ -163,15 +163,26 @@
   // (newest at the bottom, opened at the newest line). The total-lines and
   // rate cards live in the top stats row instead. Rendered only when Loki is
   // configured and the service type has logs (docker containers, k8s
-  // workloads, hosts). Loaded lines accumulate client-side — the only limit
-  // on Loki traffic is user-driven paging: a sentinel at the top of the
-  // loaded range loads the next older page when it scrolls into view, and
-  // loading stops once a page yields nothing new. The tail streams live
-  // lines over SSE.
+  // workloads, hosts). Logs are kept as one list per container — the first
+  // page of each is fetched in parallel on load — so the selector switches
+  // containers without re-fetching and the "all" view is just their merge.
+  // Paging is user-driven: a sentinel at the top of the loaded range loads
+  // the next older page (per container) when it scrolls into view. The search
+  // runs in Loki and keeps its own mixed results list; the tail streams live
+  // lines over SSE and merges them into the per-container lists.
   const LOG_PAGE = 50;
-  let logBefore = null;    // cursor: ts (ms) of the oldest rendered line
-  let logMaxTs = 0;        // newest rendered ts (ms); the tail only adds newer
-  let logHasMore = false;
+  // Per-container log state: { key, lines (newest-first), cursor (ts of the
+  // oldest loaded line), hasMore }. Key "" is the fallback single mixed
+  // stream for services whose streams carry no container_name label.
+  const logStreams = new Map();
+  // Search results: one mixed Loki-filtered list with its own cursor, kept
+  // separate from logStreams so clearing the search re-renders the
+  // per-container lists without re-fetching.
+  let logSearchLines = [];
+  let logSearchCursor = null;
+  let logSearchHasMore = false;
+  let logSearchInvalid = false; // last search was rejected by Loki (400)
+  let logStreamsFailed = false; // first page of every stream failed to load
   let logLoading = false;  // in-flight guard for scroll-triggered pages
   let logSentinel = null;  // top-of-range marker observed for infinite scroll
   let logObserver = null;  // IntersectionObserver watching the sentinel
@@ -180,6 +191,7 @@
   let logQuery = "";       // active search term
   let logRegex = false;    // regex mode: Loki `|~` (RE2) instead of `|=`
   let logCi = false;       // case-insensitive mode: Loki `(?i)` regex flag
+  let logContainer = "";   // container filter (client-side): "" = all containers
   let logGeneration = 0;   // bumped on each search; stale in-flight pages are dropped
   let logSearchTimer = null; // debounce: auto-search runs 1s after typing stops
 
@@ -223,6 +235,11 @@
               </div>
             </span>
           </form>
+          <div class="log-pick">
+            <select id="log-container" aria-label="Container filter">
+              <option value="">all</option>
+            </select>
+          </div>
         </div>
         <div class="panel-body">
           <div id="log-list" class="log-list"></div>
@@ -272,6 +289,64 @@
         infoBtn.setAttribute("aria-expanded", "false");
       }
     });
+    // Container filter: client-side — re-renders from the per-container
+    // lists. No re-fetch; the tail keeps running and keeps every container's
+    // list fresh.
+    const containerPick = $("#log-container");
+    containerPick.addEventListener("change", () => {
+      if (containerPick.value === logContainer) return;
+      logContainer = containerPick.value;
+      renderLogList("bottom");
+    });
+  }
+
+  // Fills the container selector with the distinct container_name values the
+  // service's streams carry ("all" stays the default), then fetches the first
+  // page of every stream in parallel. Services whose streams carry no
+  // container_name label (host journals) fall back to a single mixed stream
+  // keyed "".
+  async function loadLogStreams() {
+    const pick = $("#log-container");
+    let names = [];
+    try {
+      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/logs/containers`);
+      if (res.ok) names = (await res.json()).containers || [];
+    } catch (e) { /* selector stays "all" */ }
+    for (const name of names) {
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name;
+      pick.appendChild(opt);
+    }
+    const keys = names.length ? names : [""];
+    const ok = await Promise.all(keys.map((key) => loadLogPage(key, null)));
+    logStreamsFailed = ok.every((r) => !r);
+    renderLogList("bottom");
+  }
+
+  // Fetches one page of a stream's logs (newest-first, up to LOG_PAGE) and
+  // merges it below the stream's cursor. Key "" sends no container param.
+  // Returns whether the fetch succeeded.
+  async function loadLogPage(key, cursor) {
+    const qs = new URLSearchParams({ limit: String(LOG_PAGE) });
+    if (key) qs.set("container", key);
+    if (cursor != null) qs.set("before", String(cursor));
+    try {
+      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/logs?${qs}`);
+      if (!res.ok) return false;
+      const data = await res.json();
+      const lines = (data.lines || []).filter((l) => cursor == null || l.ts < cursor);
+      let stream = logStreams.get(key);
+      if (!stream) { stream = { key, lines: [], cursor: null, hasMore: false }; logStreams.set(key, stream); }
+      stream.hasMore = !!data.hasMore && lines.length > 0;
+      if (lines.length) {
+        stream.lines = stream.lines.concat(lines);
+        stream.cursor = lines[lines.length - 1].ts;
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
   }
 
   function logLineHtml(l) {
@@ -279,35 +354,64 @@
     const p = (n) => String(n).padStart(2, "0");
     const time = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
     const full = fmtEventTime(l.ts) + ":" + p(d.getSeconds());
-    return `<div class="log-line lvl-${esc(l.level)}" data-ts="${l.ts}">` +
+    return `<div class="log-line lvl-${esc(l.level)}">` +
       `<span class="log-time" title="${esc(full)}">${time}</span>` +
-      (l.container ? `<span class="log-tag" title="${esc(l.container)}">${esc(l.container)}</span>` : "") +
       `<span class="log-msg">${esc(stripAnsi(l.line))}</span></div>`;
   }
 
-  // Appends a page of lines (oldest first). Loaded lines are never dropped;
-  // paging is what limits Loki traffic. Older lines are inserted below the
-  // sentinel (which stays at the top of the loaded range) and keep the
-  // viewport anchored to the same content; live-tail growth follows the
-  // bottom when the view is already scrolled there.
-  function appendLogLines(lines, prepend) {
-    const list = $("#log-list");
-    if (!list || !lines.length) return;
-    list.querySelector(".empty")?.remove();
-    const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
-    const prevHeight = list.scrollHeight;
-    const html = lines.map(logLineHtml).join("");
-    if (prepend) {
-      const firstLine = logSentinel ? logSentinel.nextElementSibling : list.firstElementChild;
-      if (firstLine) firstLine.insertAdjacentHTML("beforebegin", html);
-      else list.insertAdjacentHTML("afterbegin", html);
-      list.scrollTop += list.scrollHeight - prevHeight;
-    } else {
-      list.insertAdjacentHTML("beforeend", html);
-      if (nearBottom) list.scrollTop = list.scrollHeight;
+  // The lines the list shows: the search results (mixed, with the container
+  // selector applied client-side) when a search is active, else the
+  // per-container lists — merged and newest-first for "all", or a single
+  // container's list.
+  function activeLogLines() {
+    if (logQuery) {
+      return logContainer
+        ? logSearchLines.filter((l) => l.container === logContainer)
+        : logSearchLines;
     }
-    const oldest = logSentinel ? logSentinel.nextElementSibling : list.firstElementChild;
-    logBefore = oldest ? Number(oldest.dataset.ts) : null;
+    if (logContainer) return logStreams.get(logContainer)?.lines || [];
+    const all = [];
+    for (const s of logStreams.values()) all.push(...s.lines);
+    return all.sort((a, b) => b.ts - a.ts);
+  }
+
+  // Whether the active view can page further.
+  function activeHasMore() {
+    if (logQuery) return logSearchHasMore;
+    if (logContainer) return !!logStreams.get(logContainer)?.hasMore;
+    for (const s of logStreams.values()) if (s.hasMore) return true;
+    return false;
+  }
+
+  // Re-renders the log list from the active view. `anchor` "bottom" opens at
+  // the newest line (initial load, container switches, searches); otherwise
+  // the viewport stays on the same content while older lines are inserted
+  // above it. A sentinel marks the top of the loaded range, and a view that
+  // doesn't fill the list keeps loading older pages.
+  function renderLogList(anchor) {
+    const list = $("#log-list");
+    if (!list) return;
+    const lines = activeLogLines();
+    logObserver?.disconnect();
+    logObserver = null;
+    logSentinel = null;
+    const prevHeight = list.scrollHeight;
+    const prevTop = list.scrollTop;
+    list.innerHTML = lines.length
+      ? lines.slice().reverse().map(logLineHtml).join("") // oldest at the top
+      : `<div class="empty compact">${emptyLogState()}</div>`;
+    if (lines.length) {
+      list.insertAdjacentHTML("afterbegin", '<div id="log-sentinel" aria-hidden="true"></div>');
+      observeLogSentinel();
+    }
+    if (anchor === "bottom") list.scrollTop = list.scrollHeight;
+    else list.scrollTop = prevTop + (list.scrollHeight - prevHeight);
+    fillVisibleLogs(anchor);
+  }
+
+  function emptyLogState() {
+    if (logQuery) return logSearchInvalid ? "invalid search" : "no logs";
+    return logStreamsFailed ? "logs unavailable" : "no logs";
   }
 
   // Watches the sentinel (rooted at the scrollable list): when it scrolls
@@ -324,116 +428,161 @@
     logObserver.observe(logSentinel);
   }
 
-  async function loadLogLines() {
+  // After a render, loads older pages while the sentinel sits in the list
+  // viewport and data remains, so a short view fills without waiting for a
+  // scroll (IntersectionObserver only fires on intersection changes). The
+  // anchor keeps the fill consistent with what triggered it.
+  function fillVisibleLogs(anchor) {
     const list = $("#log-list");
-    if (!list) return;
-    const gen = logGeneration;
+    if (!list || !logSentinel || logLoading || !activeHasMore()) return;
+    const sr = logSentinel.getBoundingClientRect();
+    const lr = list.getBoundingClientRect();
+    if (sr.bottom > lr.top - 100 && sr.top < lr.bottom + 100) loadOlderLogs(anchor);
+  }
+
+  // Loads the next older page for the active view: one request for the
+  // filtered container (or the mixed search results), or one per stream that
+  // still has data for "all" — each stream pages with its own cursor, so the
+  // lists stay gap-free. `anchor` is passed to renderLogList ("preserve" for
+  // scroll-triggered pages, "bottom" for the fill loop).
+  async function loadOlderLogs(anchor = "preserve") {
+    if (logLoading || !activeHasMore()) return;
+    logLoading = true;
     try {
-      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/logs?limit=${LOG_PAGE}${logQuery ? "&" + logSearchQuery() : ""}`);
-      if (gen !== logGeneration) return; // superseded by a newer search
-      if (!res.ok) {
-        // 400: Loki rejected the search (e.g. an invalid regex); anything
-        // else: no usable answer from Loki.
-        list.innerHTML = res.status === 400
-          ? '<div class="empty compact">invalid search</div>'
-          : '<div class="empty compact">logs unavailable</div>';
-        return;
+      if (logQuery) {
+        const gen = logGeneration;
+        await loadSearchPage(gen);
+        if (gen !== logGeneration) return; // superseded by a newer search
+      } else {
+        const streams = logContainer
+          ? [logStreams.get(logContainer)].filter((s) => s?.hasMore)
+          : [...logStreams.values()].filter((s) => s.hasMore);
+        if (!streams.length) return;
+        await Promise.all(streams.map((s) => loadLogPage(s.key, s.cursor)));
       }
-      const data = await res.json();
-      const lines = data.lines || []; // newest first
-      logHasMore = !!data.hasMore;
-      list.innerHTML = lines.length
-        ? lines.slice().reverse().map(logLineHtml).join("") // oldest at the top
-        : '<div class="empty compact">no logs</div>';
-      if (lines.length) {
-        list.insertAdjacentHTML("afterbegin", '<div id="log-sentinel" aria-hidden="true"></div>');
-        observeLogSentinel();
-      }
-      logBefore = lines.length ? lines[lines.length - 1].ts : null;
-      logMaxTs = lines.length ? lines[0].ts : 0;
-      list.scrollTop = list.scrollHeight; // open at the newest line
-    } catch (e) {
-      if (gen !== logGeneration) return;
-      list.innerHTML = '<div class="empty compact">logs unavailable</div>';
+      renderLogList(anchor);
+    } finally {
+      logLoading = false;
+      fillVisibleLogs(anchor); // the render's own fill check was guarded by logLoading
     }
   }
 
-  async function loadOlderLogs() {
-    if (!logBefore || logLoading || !logHasMore) return;
-    logLoading = true;
-    const gen = logGeneration;
-    try {
-      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/logs?limit=${LOG_PAGE}&before=${logBefore}${logQuery ? "&" + logSearchQuery() : ""}`);
-      if (!res.ok) throw new Error();
-      const data = await res.json();
-      if (gen !== logGeneration) return; // superseded by a newer search
-      let lines = data.lines || [];
-      // The cursor timestamp is inclusive on the Loki side: drop the lines
-      // at/above it so the page boundary doesn't repeat.
-      lines = lines.filter((l) => l.ts < logBefore);
-      // Nothing new below the cursor: every log is loaded, stop triggering.
-      logHasMore = lines.length ? !!data.hasMore : false;
-      appendLogLines(lines.slice().reverse(), true);
-    } catch (e) { /* keep the current list */ }
-    finally { logLoading = false; }
-  }
-
-  // Search params shared by the logs and tail endpoints: the term plus the
-  // active modes (regex, case-insensitive).
+  // Query params shared by the logs and tail endpoints: the term plus the
+  // active modes (regex, case-insensitive). The container filter stays
+  // client-side and never reaches the backend.
   function logSearchQuery() {
-    const p = new URLSearchParams({ q: logQuery });
-    if (logRegex) p.set("regex", "true");
-    if (logCi) p.set("ci", "true");
+    const p = new URLSearchParams();
+    if (logQuery) {
+      p.set("q", logQuery);
+      if (logRegex) p.set("regex", "true");
+      if (logCi) p.set("ci", "true");
+    }
     return p.toString();
   }
 
-  // Re-runs the log list and tail against the current search term and modes.
-  // Loki does the filtering; the chart and the total/rate cards stay
-  // service-level and ignore the search. Pages already in flight when the
-  // search changes are dropped via the generation counter. `force` re-runs
-  // even with an unchanged term (mode toggles); an empty term with no active
-  // search is still a no-op.
+  // Runs the current search: resets the search view, fetches its first mixed
+  // (Loki-filtered) page and re-renders. Clearing the search drops the search
+  // view and re-renders the per-container lists — no re-fetch. Pages already
+  // in flight are dropped via the generation counter.
+  async function startLogSearch() {
+    const gen = ++logGeneration;
+    logSearchLines = [];
+    logSearchCursor = null;
+    logSearchHasMore = false;
+    logSearchInvalid = false;
+    logTail?.close();
+    logTail = null;
+    const list = $("#log-list");
+    if (list && logQuery) list.innerHTML = '<div class="empty compact">searching…</div>';
+    if (logQuery) {
+      await loadSearchPage(gen);
+      if (gen !== logGeneration) return; // superseded by a newer search
+    }
+    renderLogList("bottom");
+    startLogTail();
+  }
+
+  // Fetches one page of the mixed search results (newest-first) and merges
+  // them below the search cursor. A Loki 400 (e.g. an invalid regex) flags
+  // the view; anything else keeps the current results.
+  async function loadSearchPage(gen) {
+    const p = new URLSearchParams(logSearchQuery());
+    p.set("limit", String(LOG_PAGE));
+    if (logSearchCursor != null) p.set("before", String(logSearchCursor));
+    try {
+      const res = await fetch(`${API}/services/${encodeURIComponent(id)}/logs?${p}`);
+      if (!res.ok) {
+        if (gen !== logGeneration) return;
+        logSearchInvalid = res.status === 400;
+        return;
+      }
+      const data = await res.json();
+      if (gen !== logGeneration) return; // superseded by a newer search
+      // The cursor timestamp is inclusive on the Loki side: drop the lines
+      // at/above it so the page boundary doesn't repeat.
+      const lines = (data.lines || []).filter((l) => logSearchCursor == null || l.ts < logSearchCursor);
+      logSearchHasMore = !!data.hasMore && lines.length > 0;
+      if (lines.length) {
+        logSearchLines = logSearchLines.concat(lines);
+        logSearchCursor = lines[lines.length - 1].ts;
+      }
+    } catch (e) { /* keep the current results */ }
+  }
+
+  // Re-runs the search against the current term and modes. Loki does the
+  // filtering; the chart and the total/rate cards stay service-level and
+  // ignore the search. `force` re-runs even with an unchanged term (mode
+  // toggles); an empty term with no active search is still a no-op.
   function applyLogSearch(force) {
     const q = ($("#log-search-input")?.value || "").trim();
     if (!force && q === logQuery) return;
     if (force && q === "" && logQuery === "") return;
     logQuery = q;
-    logGeneration++;
-    logObserver?.disconnect();
-    logObserver = null;
-    logSentinel = null;
-    logBefore = null;
-    logHasMore = false;
-    logMaxTs = 0;
-    logTail?.close();
-    logTail = null;
-    const list = $("#log-list");
-    if (list) list.innerHTML = '<div class="empty compact">searching…</div>';
-    loadLogLines().finally(startLogTail);
+    startLogSearch();
   }
 
   function startLogTail() {
     logTail?.close();
-    logTail = new EventSource(`${API}/services/${encodeURIComponent(id)}/logs/tail${logQuery ? "?" + logSearchQuery() : ""}`);
+    const qs = logSearchQuery();
+    logTail = new EventSource(`${API}/services/${encodeURIComponent(id)}/logs/tail${qs ? "?" + qs : ""}`);
     // EventSource reconnects on its own; the backend retries the Loki
     // WebSocket too, so no connection indicator is shown.
     logTail.onmessage = (ev) => {
       try {
         const data = JSON.parse(ev.data);
-        const lines = [];
+        const list = $("#log-list");
+        const nearBottom = list ? list.scrollHeight - list.scrollTop - list.clientHeight < 40 : false;
+        const frame = [];
         for (const s of data.streams || []) {
           const container = s.stream?.container_name || "";
           const level = s.stream?.detected_level || "unknown";
           for (const [ts, line] of s.values || []) {
-            lines.push({ ts: Number(ts) / 1e6, line, container, level });
+            frame.push({ ts: Number(ts) / 1e6, line, container, level });
           }
         }
         // The tail replays a lookback window on connect: keep only lines
-        // newer than what is already rendered, oldest first.
-        const fresh = lines.filter((l) => l.ts > logMaxTs).sort((a, b) => a.ts - b.ts);
-        if (!fresh.length) return;
-        logMaxTs = fresh[fresh.length - 1].ts;
-        appendLogLines(fresh, false);
+        // newer than what the target list already holds, oldest first.
+        frame.sort((a, b) => a.ts - b.ts);
+        let appended = false;
+        for (const l of frame) {
+          if (logQuery) {
+            if (l.ts <= (logSearchLines.length ? logSearchLines[0].ts : 0)) continue;
+            logSearchLines.unshift(l);
+          } else {
+            let stream = logStreams.get(l.container);
+            if (!stream) { stream = { key: l.container, lines: [], cursor: null, hasMore: false }; logStreams.set(stream.key, stream); }
+            if (l.ts <= (stream.lines.length ? stream.lines[0].ts : 0)) continue;
+            stream.lines.unshift(l);
+          }
+          // Only lines the current view includes are rendered; the rest stay
+          // in their stream's list until the selector switches to them.
+          if (!logContainer || l.container === logContainer) {
+            list?.querySelector(".empty")?.remove();
+            list?.insertAdjacentHTML("beforeend", logLineHtml(l));
+            appended = true;
+          }
+        }
+        if (appended && list && nearBottom) list.scrollTop = list.scrollHeight;
       } catch (e) { /* ignore malformed frame */ }
     };
   }
@@ -607,7 +756,7 @@
       await loadEvents();
       if (logsEnabled()) {
         buildLogsPanel();
-        await Promise.all([loadLogLines(), loadLogStats()]);
+        await Promise.all([loadLogStreams(), loadLogStats()]);
         startLogTail();
       }
       // Keep the page live: re-fetch the service, its charts, the events and

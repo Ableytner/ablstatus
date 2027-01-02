@@ -1,4 +1,4 @@
-using AblStatus.Api.Configuration;
+using AblStatus.Core.Configuration;
 using AblStatus.DataAccess;
 
 namespace AblStatus.Api.Services;

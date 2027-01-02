@@ -111,6 +111,28 @@ public sealed class LokiClient(HttpClient http)
         return lines;
     }
 
+    /// <summary>
+    /// Distinct container_name values across the streams matching the
+    /// selector (Loki's label-values API) — the containers the service's log
+    /// lines carry, empty when no matching stream has the label.
+    /// </summary>
+    public async Task<List<string>> QueryContainerNamesAsync(string selector, CancellationToken ct)
+    {
+        var url = $"loki/api/v1/label/container_name/values?query={Uri.EscapeDataString("{" + selector + "}")}";
+        using var res = await GetAsync(url, ct);
+        var names = new List<string>();
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
+        if (doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var v in data.EnumerateArray())
+            {
+                if (v.GetString() is { } s && s.Length > 0) names.Add(s);
+            }
+        }
+        names.Sort(StringComparer.Ordinal);
+        return names;
+    }
+
     /// <summary>Builds the WebSocket URL for the live tail of a selector.</summary>
     public Uri TailUri(string selector, string? search, bool regex, bool ci)
     {

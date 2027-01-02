@@ -1,6 +1,6 @@
 using System.Globalization;
-using AblStatus.Api.Configuration;
 using AblStatus.Core.Collectors;
+using AblStatus.Core.Configuration;
 using AblStatus.Core.Models;
 using AblStatus.DataAccess;
 using AblStatus.DataAccess.Models;
@@ -234,7 +234,9 @@ public sealed class SnapshotReader(Store store, AblStatusOptions options, Active
         }
 
         // ---- docker containers ----
-        foreach (var d in latest.DockerServices.Values)
+        foreach (var d in latest.DockerServices.Values
+            .OrderBy(d => d.Container, StringComparer.Ordinal)
+            .ThenBy(d => d.Host, StringComparer.Ordinal))
         {
             services.Add(BuildDockerService(d, latest, recentEvents, uptimeFor));
         }

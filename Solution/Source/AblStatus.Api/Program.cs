@@ -1,8 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using AblStatus.Api.Configuration;
 using AblStatus.Api.Services;
 using AblStatus.Core.Collectors;
+using AblStatus.Core.Configuration;
 using AblStatus.DataAccess;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.StaticFiles;
@@ -46,7 +46,7 @@ public class Program
             sp.GetRequiredService<IHttpClientFactory>().CreateClient("loki")));
         builder.Services.AddSingleton<ICollector>(sp => new PrometheusCollector(
             sp.GetRequiredService<IHttpClientFactory>().CreateClient("prometheus"),
-            options.PrometheusUrl,
+            options,
             sp.GetRequiredService<Store>(),
             sp.GetRequiredService<ActiveServices>(),
             sp.GetRequiredService<SyncRegistry>(),
