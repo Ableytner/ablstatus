@@ -27,19 +27,20 @@ public sealed class Store : IDisposable
             Mode = SqliteOpenMode.ReadWriteCreate,
         }.ToString();
 
-        var handler = new DbMigrationHandler(connectionString);
-        handler.Migrate();
-
-        // WAL mode lets the writer and readers proceed concurrently. The mode is
-        // persisted in the database file, so it only needs to be set once; this
-        // also doubles as the reachability probe.
+        // Rollback journal mode keeps the database in a single file: the journal
+        // exists only while a write transaction is open and is deleted on commit.
+        // Leaving WAL needs an exclusive lock, so this probe runs before DbUp
+        // opens a connection; the mode persists in the file header.
         using (var probe = new SqliteConnection(connectionString))
         {
             probe.Open();
             using var cmd = probe.CreateCommand();
-            cmd.CommandText = "PRAGMA journal_mode = WAL;";
+            cmd.CommandText = "PRAGMA journal_mode = DELETE;";
             cmd.ExecuteScalar();
         }
+
+        var handler = new DbMigrationHandler(connectionString);
+        handler.Migrate();
 
         return new Store(connectionString);
     }

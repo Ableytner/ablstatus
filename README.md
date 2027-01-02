@@ -514,8 +514,12 @@ defaults to `degraded`). A missing, empty, or invalid file shows no banner.
 
 ## Deployment notes
 
-- **One image, one SQLite file.** Back up the `/data` volume to preserve
-  metric history. The notice file is separate and not backed up here.
+- **One image, one SQLite file.** The database uses SQLite's rollback journal,
+  so `/data` holds a single `ablstatus.db` — no WAL/SHM side files. A copy taken
+  between writes is fully consistent; one landing mid-write can be stale or,
+  rarely, torn (the live database is never affected). For a guaranteed-consistent
+  snapshot use `sqlite3 .backup`. Back up the `/data` volume to preserve metric
+  history. The notice file is separate and not backed up here.
 - The container runs as the non-root `app` user (UID 1654). Bind mounts take
   host ownership, so pre-create `./data` writable by UID 1654
   (`mkdir -p data && chmod 777 data`) before the first start.

@@ -9,8 +9,6 @@ obj/
 # ---- Runtime data volume (SQLite db, notice file) ----
 data/
 *.db
-*.db-shm
-*.db-wal
 *.sqlite
 *.sqlite3
 
